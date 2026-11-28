@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """
-csi_heatmap.py — Heatmap of CSI amplitude / phase / amplitude-variance
-over time × subcarrier.
+csi_heatmap.py — Heatmap of CSI amplitude / phase / amplitude-variance /
+turbulence (std/mean) over time × subcarrier.
 
 Input:  CSV file, serial port, or stdin pipe.
-Output: stacked matplotlib panels (amplitude, phase, and/or rolling variance).
+Output: stacked matplotlib panels (amplitude, phase, rolling variance,
+and/or rolling turbulence).
 
 Examples:
     python csi_heatmap.py csi_data.csv
     python csi_heatmap.py --csv csi_data.csv --display amplitude variance
+    python csi_heatmap.py csi_data.csv --display amplitude turbulence --turbulence-window 30
     python csi_heatmap.py --live /dev/ttyACM1 --subcarrier-range 10:50
     idf.py monitor | python csi_heatmap.py --stdin --csi-column 25 --live
 """
@@ -21,6 +23,7 @@ import csv
 import math
 import time
 import collections
+from pathlib import Path
 from typing import Iterator
 
 import numpy as np
@@ -40,7 +43,7 @@ except ImportError:
 
 def parse_args():
     p = argparse.ArgumentParser(
-        description="CSI heatmap (amplitude / phase / amplitude-variance)."
+        description="CSI heatmap (amplitude / phase / amplitude-variance / turbulence)."
     )
 
     # Input
@@ -87,15 +90,22 @@ def parse_args():
     p.add_argument(
         "--display",
         nargs="+",
-        choices=["amplitude", "phase", "variance"],
+        choices=["amplitude", "phase", "variance", "turbulence"],
         default=["amplitude", "phase"],
-        help="Panels to show. 'variance' = rolling variance of amplitude",
+        help="Panels to show. 'variance' = rolling variance of amplitude, "
+        "'turbulence' = rolling std/mean of amplitude",
     )
     p.add_argument(
         "--variance-window",
         type=int,
         default=20,
         help="Window (packets) used for rolling variance (default 20)",
+    )
+    p.add_argument(
+        "--turbulence-window",
+        type=int,
+        default=20,
+        help="Window (packets) used for rolling turbulence (default 20)",
     )
 
     p.add_argument(
@@ -127,12 +137,15 @@ def parse_args():
     p.add_argument("--amplitude-colormap", default="plasma")
     p.add_argument("--phase-colormap", default="twilight")
     p.add_argument("--variance-colormap", default="inferno")
+    p.add_argument("--turbulence-colormap", default="magma")
     p.add_argument("--vmin-amp", type=float, default=None)
     p.add_argument("--vmax-amp", type=float, default=None)
     p.add_argument("--vmin-phase", type=float, default=-math.pi)
     p.add_argument("--vmax-phase", type=float, default=math.pi)
     p.add_argument("--vmin-var", type=float, default=None)
     p.add_argument("--vmax-var", type=float, default=None)
+    p.add_argument("--vmin-turb", type=float, default=None)
+    p.add_argument("--vmax-turb", type=float, default=None)
 
     p.add_argument("--save", default=None, help="Save PNG/PDF (static mode only)")
     p.add_argument("--dpi", type=int, default=200)
@@ -277,7 +290,7 @@ def decode_csv_row(
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Rolling variance (per subcarrier)
+# Rolling variance and turbulence (per subcarrier)
 # ═══════════════════════════════════════════════════════════════════════════
 
 
@@ -301,6 +314,32 @@ def compute_rolling_variance(matrix: np.ndarray, window: int) -> np.ndarray:
             s2 = cs2[:, t] - cs2[:, start]
         mean = s / w
         out[:, t] = np.maximum(s2 / w - mean**2, 0.0)
+    return out
+
+
+def compute_rolling_turbulence(matrix: np.ndarray, window: int) -> np.ndarray:
+    """
+    matrix: shape (K, T). Returns (K, T) where column t is the rolling
+    coefficient of variation std(amplitudes) / mean(amplitudes) over the
+    previous min(window, t+1) samples along the time axis. The mean is
+    floored at an epsilon to avoid division by zero.
+    """
+    K, T = matrix.shape
+    out = np.zeros((K, T), dtype=np.float64)
+    cs = np.cumsum(matrix, axis=1)
+    cs2 = np.cumsum(matrix**2, axis=1)
+    for t in range(T):
+        w = min(window, t + 1)
+        start = t - w
+        if start < 0:
+            s = cs[:, t]
+            s2 = cs2[:, t]
+        else:
+            s = cs[:, t] - cs[:, start]
+            s2 = cs2[:, t] - cs2[:, start]
+        mean = s / w
+        var = np.maximum(s2 / w - mean**2, 0.0)
+        out[:, t] = np.sqrt(var) / np.maximum(mean, 1e-9)
     return out
 
 
@@ -341,12 +380,21 @@ class CsiBuffer:
             return 0, self.K - 1
         return max(0, min(lo, self.K - 1)), max(0, min(hi, self.K - 1))
 
-    def matrix(self, kind: str, lo: int, hi: int, var_window: int = 0) -> np.ndarray:
-        src = self.amps if kind in ("amplitude", "variance") else self.phs
+    def matrix(
+        self,
+        kind: str,
+        lo: int,
+        hi: int,
+        var_window: int = 0,
+        turb_window: int = 0,
+    ) -> np.ndarray:
+        src = self.amps if kind in ("amplitude", "variance", "turbulence") else self.phs
         m = np.column_stack(list(src))
         m = m[lo : hi + 1, :]
         if kind == "variance":
             m = compute_rolling_variance(m, var_window)
+        elif kind == "turbulence":
+            m = compute_rolling_turbulence(m, turb_window)
         return m
 
     def x_extent_live(self) -> tuple[float, float]:
@@ -357,7 +405,7 @@ class CsiBuffer:
         t = list(self.ts)
         if len(t) < 2:
             return 0.0, 1.0
-        return t[0], t[-1]
+        return 0.0, t[-1] - t[0]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -385,6 +433,13 @@ DISPLAY_CONFIG = {
         vmax_attr="vmax_var",
         label="Variance of amplitude",
         title="Amplitude variance (rolling)",
+    ),
+    "turbulence": dict(
+        cmap_attr="turbulence_colormap",
+        vmin_attr="vmin_turb",
+        vmax_attr="vmax_turb",
+        label="Std / mean of amplitude",
+        title="Turbulence (σ/μ, rolling)",
     ),
 }
 
@@ -434,6 +489,8 @@ def finalise_axes(ax, y_lo, y_hi, first_axis, x_lo, x_hi):
 def run_live(args):
     plt.ion()  # interactive, only for live
     source, is_csv = open_input_source(args)
+    src = args.csv or args.input or ""
+    name_part = f"{Path(src).name} — " if is_csv and src else ""
     strip_brackets = is_csv or args.no_brackets
     buf = CsiBuffer(args.time_window)
 
@@ -474,7 +531,7 @@ def run_live(args):
             extent = (x_lo, x_hi, y_lo, y_hi + 1)
 
             for idx, mode in enumerate(args.display):
-                m = buf.matrix(mode, y_lo, y_hi, args.variance_window)
+                m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
                 image, _ = draw_or_update(
                     images[mode], axes[idx], m, extent, mode, args, fig
                 )
@@ -489,7 +546,7 @@ def run_live(args):
                 )
 
             fig.suptitle(
-                f"{args.title} — last {args.time_window:.0f} s, "
+                f"{args.title} — {name_part}last {args.time_window:.0f} s, "
                 f"sc {y_lo}–{y_hi}, total={total}"
             )
             fig.canvas.flush_events()
@@ -537,20 +594,22 @@ def run_static(args):
         )
 
     fig, axes = build_figure(args.display)
+    src_name = Path(args.csv or args.input or "").name
+    name_part = f"  —  {src_name}" if src_name else ""
     y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
     x_lo, x_hi = buf.x_extent_static()
     t = list(buf.ts)
     extent = (x_lo, x_hi, y_lo, y_hi + 1)
 
     for idx, mode in enumerate(args.display):
-        m = buf.matrix(mode, y_lo, y_hi, args.variance_window)
+        m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
         draw_or_update(None, axes[idx], m, extent, mode, args, fig)
         axes[idx].set_xlim(x_lo, x_hi)
         axes[idx].set_ylim(y_lo, y_hi + 1)
         if idx == len(args.display) - 1:
-            axes[idx].set_xlabel("Time (s)" if t[-1] > 1e9 else "Packet index")
+            axes[idx].set_xlabel("Time since start (s)" if t[-1] > 1e9 else "Packet index")
 
-    fig.suptitle(f"{args.title}  —  sc {y_lo}–{y_hi}, {total} packets")
+    fig.suptitle(f"{args.title}{name_part}  —  sc {y_lo}–{y_hi}, {total} packets")
     fig.tight_layout()
 
     if args.save:
