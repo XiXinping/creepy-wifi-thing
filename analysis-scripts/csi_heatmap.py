@@ -11,6 +11,7 @@ Examples:
     python csi_heatmap.py csi_data.csv
     python csi_heatmap.py --csv csi_data.csv --display amplitude variance
     python csi_heatmap.py csi_data.csv --display amplitude turbulence --turbulence-window 30
+    python csi_heatmap.py run1.csv run2.csv run3.csv --display amplitude turbulence
     python csi_heatmap.py --live /dev/ttyACM1 --subcarrier-range 10:50
     idf.py monitor | python csi_heatmap.py --stdin --csi-column 25 --live
 """
@@ -48,7 +49,10 @@ def parse_args():
 
     # Input
     p.add_argument(
-        "input", nargs="?", help="CSV path or serial port (omit when using --stdin)"
+        "input",
+        nargs="*",
+        help="One or more CSV paths, or a serial port (omit when using --stdin). "
+        "Multiple .csv files render a side-by-side comparison grid (static only).",
     )
     p.add_argument(
         "--csv",
@@ -190,13 +194,22 @@ def open_serial_source(port: str, baud: int, timeout: float) -> Iterator[str]:
         ser.close()
 
 
+def input_paths(args) -> list[str]:
+    """All positional paths plus the --csv alias, in order."""
+    paths = list(args.input or [])
+    if args.csv:
+        paths.append(args.csv)
+    return paths
+
+
 def open_input_source(args) -> tuple[Iterator, bool]:
     """Returns (iterator, is_csv)."""
     if args.stdin:
         return open_stdin_source(), False
-    path = args.csv or args.input
-    if not path:
+    paths = input_paths(args)
+    if not paths:
         raise SystemExit("No input given. Pass a .csv path, a serial port, or --stdin.")
+    path = paths[0]
     if path.lower().endswith(".csv") and not args.live:
         return open_csv_source(path), True
     if path.lower().endswith(".csv") and args.live:
@@ -489,7 +502,8 @@ def finalise_axes(ax, y_lo, y_hi, first_axis, x_lo, x_hi):
 def run_live(args):
     plt.ion()  # interactive, only for live
     source, is_csv = open_input_source(args)
-    src = args.csv or args.input or ""
+    paths = input_paths(args)
+    src = paths[0] if paths else ""
     name_part = f"{Path(src).name} — " if is_csv and src else ""
     strip_brackets = is_csv or args.no_brackets
     buf = CsiBuffer(args.time_window)
@@ -563,18 +577,12 @@ def run_live(args):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def run_static(args):
-    source, is_csv = open_input_source(args)
-    strip_brackets = is_csv or args.no_brackets
+def load_csv_file(path: str, args) -> tuple[CsiBuffer, int]:
+    """Decode one CSV into a buffer. Returns (buffer, packet_count)."""
     buf = CsiBuffer(time_window=float("inf"))
-
-    sc_lo, sc_hi = (None, None)
-    if args.subcarrier_range:
-        sc_lo, sc_hi = (int(x) for x in args.subcarrier_range.split(":"))
-
     total = 0
-    for row in source:
-        decoded = decode_csv_row(row, args.csi_column, strip_brackets)
+    for row in open_csv_source(path):
+        decoded = decode_csv_row(row, args.csi_column, True)
         if decoded is None:
             continue
         try:
@@ -585,31 +593,67 @@ def run_static(args):
             total += 1
         if args.max_packets and total >= args.max_packets:
             break
+    return buf, total
 
-    print(f"Loaded {total} packets", file=sys.stderr)
-    if total == 0:
+
+def run_static(args):
+    sc_lo, sc_hi = (None, None)
+    if args.subcarrier_range:
+        sc_lo, sc_hi = (int(x) for x in args.subcarrier_range.split(":"))
+
+    paths = input_paths(args)
+    if not paths:
+        raise SystemExit("No input given. Pass a .csv path, a serial port, or --stdin.")
+
+    entries: list[tuple[str, CsiBuffer, int]] = []
+    for path in paths:
+        try:
+            buf, total = load_csv_file(path, args)
+        except OSError as exc:
+            print(f"Warning: could not read {path}: {exc}", file=sys.stderr)
+            continue
+        if total == 0:
+            print(f"Warning: no CSI rows parsed from {path}, skipping", file=sys.stderr)
+            continue
+        print(f"Loaded {total} packets from {Path(path).name}", file=sys.stderr)
+        entries.append((path, buf, total))
+
+    if not entries:
         raise SystemExit(
             "No CSI rows parsed. Check --csi-column (expected 0-based index of "
             "the bracketed blob) and whether your CSV uses brackets."
         )
 
-    fig, axes = build_figure(args.display)
-    src_name = Path(args.csv or args.input or "").name
-    name_part = f"  —  {src_name}" if src_name else ""
-    y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
-    x_lo, x_hi = buf.x_extent_static()
-    t = list(buf.ts)
-    extent = (x_lo, x_hi, y_lo, y_hi + 1)
+    modes = args.display
+    n_rows, n_cols = len(entries), len(modes)
+    figsize = (12, 4.5 * n_cols) if n_rows == 1 else (max(12, 7 * n_cols), 4.5 * n_rows)
+    fig, grid = plt.subplots(n_rows, n_cols, squeeze=False, figsize=figsize)
 
-    for idx, mode in enumerate(args.display):
-        m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
-        draw_or_update(None, axes[idx], m, extent, mode, args, fig)
-        axes[idx].set_xlim(x_lo, x_hi)
-        axes[idx].set_ylim(y_lo, y_hi + 1)
-        if idx == len(args.display) - 1:
-            axes[idx].set_xlabel("Time since start (s)" if t[-1] > 1e9 else "Packet index")
+    for r, (path, buf, total) in enumerate(entries):
+        y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
+        x_lo, x_hi = buf.x_extent_static()
+        t = list(buf.ts)
+        extent = (x_lo, x_hi, y_lo, y_hi + 1)
+        for c, mode in enumerate(modes):
+            ax = grid[r][c]
+            m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
+            draw_or_update(None, ax, m, extent, mode, args, fig)
+            ax.set_xlim(x_lo, x_hi)
+            ax.set_ylim(y_lo, y_hi + 1)
+            if n_rows > 1:
+                ax.set_title(f"{DISPLAY_CONFIG[mode]['title']} — {Path(path).name} ({total} pkts)")
+            if r == n_rows - 1:
+                ax.set_xlabel("Time since start (s)" if t[-1] > 1e9 else "Packet index")
 
-    fig.suptitle(f"{args.title}{name_part}  —  sc {y_lo}–{y_hi}, {total} packets")
+    if n_rows > 1:
+        fig.suptitle(f"{args.title} — {n_rows} files")
+    else:
+        src_name = Path(entries[0][0]).name
+        name_part = f"  —  {src_name}" if src_name else ""
+        _, buf, total = entries[0]
+        y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
+        fig.suptitle(f"{args.title}{name_part}  —  sc {y_lo}–{y_hi}, {total} packets")
+
     fig.tight_layout()
 
     if args.save:
@@ -626,8 +670,19 @@ def run_static(args):
 
 def main():
     args = parse_args()
-    path = args.csv or args.input
-    if args.stdin or args.live or (path and not path.lower().endswith(".csv")):
+    paths = input_paths(args)
+    if args.stdin:
+        run_live(args)
+        return
+    if len(paths) > 1:
+        if args.live:
+            raise SystemExit("--live is not supported with multiple input files.")
+        if not all(p.lower().endswith(".csv") for p in paths):
+            raise SystemExit("Multiple inputs are only supported for .csv files.")
+        run_static(args)
+        return
+    path = paths[0] if paths else None
+    if args.live or (path and not path.lower().endswith(".csv")):
         run_live(args)
     else:
         run_static(args)
