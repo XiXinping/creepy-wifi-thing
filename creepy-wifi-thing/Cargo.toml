@@ -106,6 +106,7 @@ embassy-sync = "0.8.0"
 embassy-futures = "0.1.2"
 
 esp-println = { version = "0.18.0", default-features = false, features = ["esp32c6"] }
+micromath = { version = "2.2.0", features = ["statistics"] }
 
 [dev-dependencies]
 embedded-test = { version = "0.7.1", features = [

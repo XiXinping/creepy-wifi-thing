@@ -67,7 +67,7 @@ const HE20: bool = false;
 /// How many distinct transmitters to track.
 const MAX_SOURCES: usize = 4;
 
-const EMITTER_MAC: Option<[u8; 6]> = Some([0x10, 0xBD, 0xA3, 0xAE, 0x7B, 0x04]);
+const EMITTER_MAC: Option<[u8; 6]> = Some([0x10, 0xBD, 0xA3, 0xAD, 0x9F, 0xC8]);
 
 static WIFI_CONTROLLER: static_cell::StaticCell<WifiController<'static>> =
     static_cell::StaticCell::new();
@@ -187,10 +187,10 @@ static SUBCARRIERS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU3
 
 /// HE-LTF acquisition exists only on the 802.11ax parts.
 fn csi_config() -> CsiConfig {
-    #[cfg(any(feature = "esp32c5", feature = "esp32c6"))]
-    if HE20 {
-        return CsiConfig::he20();
-    }
+    //#[cfg(any(feature = "esp32c5", feature = "esp32c6"))]
+    //if HE20 {
+    //    return CsiConfig::he20();
+    //}
     CsiConfig::default()
 }
 

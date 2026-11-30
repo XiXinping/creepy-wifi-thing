@@ -45,6 +45,7 @@ use embassy_time::{Duration, Instant, Timer};
 use esp_csi_rs::logging::logging::{LogMode, init_logger};
 use esp_csi_rs::{CsiNode, EmitterConfig, EmitterPhy, NodeHardware};
 use esp_hal::clock::CpuClock;
+use esp_hal::gpio::{Level, Output, OutputConfig};
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use esp_radio::wifi::WifiController;
@@ -69,7 +70,7 @@ const DST_MAC: Option<[u8; 6]> = None;
 /// Max TX power in 0.25 dBm steps, range [8, 84]; 80 = 20 dBm. esp-radio's default is 20 (5 dBm).
 /// The driver may cap it lower per PHY rate.
 /// See: https://docs.espressif.com/projects/rust/esp-radio/1.0.0-beta.1/esp32/esp_radio/wifi/struct.WifiController.html#method.set_max_tx_power
-const TX_POWER_QUARTER_DBM: i8 = 80;
+const TX_POWER_MAX: i8 = 84;
 
 // ────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -94,11 +95,19 @@ async fn main(spawner: Spawner) -> ! {
         .expect("Failed to initialize Wi-Fi controller");
     let controller = WIFI_CONTROLLER.init(wifi_controller);
 
+    // Set GPIO 3 to low to enable toggling between the external antenna and the internal antenna
+    Output::new(peripherals.GPIO3, Level::Low, OutputConfig::default());
+
+    Timer::after_millis(100).await;
+
+    // Set GPIO 14 to high to enable the external antenna
+    Output::new(peripherals.GPIO14, Level::High, OutputConfig::default());
+
     // `WifiController::new` already started Wi-Fi in STA mode, and the emitter's bring-up stays in
     // STA mode, so this survives into `node.run()`.
     // Must happen here: `NodeHardware` takes the controller's only `&mut`.
     controller
-        .set_max_tx_power(TX_POWER_QUARTER_DBM)
+        .set_max_tx_power(TX_POWER_MAX)
         .expect("Failed to set TX power");
 
     let mut emitter = EmitterConfig::new(CHANNEL, PHY).with_period(PERIOD);

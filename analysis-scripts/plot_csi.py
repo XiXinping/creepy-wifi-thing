@@ -12,6 +12,10 @@ CSV replay respects the appended Unix timestamp column
     1.0 = original real-time rate
     2.0 = twice as fast
     0   = as fast as possible (no sleep)
+
+Optional outlier removal runs at ingest, before anything is plotted:
+    python csi_live_plot.py --csv data.csv --hampel
+    python csi_live_plot.py --csv data.csv --hampel --hampel-window 15 --hampel-threshold 3
 """
 
 import sys
@@ -24,6 +28,8 @@ import collections
 import matplotlib
 import matplotlib.pyplot as plt
 import numpy as np
+
+from filters import add_hampel_arguments, build_hampel_filters, hampel_label
 
 try:
     import serial
@@ -141,6 +147,9 @@ def parse_args():
         action="store_true",
         help="Only show the amplitude panel (single plot)",
     )
+
+    # Outlier filtering — applied at ingest, before anything is plotted.
+    add_hampel_arguments(p)
 
     return p.parse_args()
 
@@ -322,6 +331,33 @@ def parse_csv_row(row, csi_index, ts_col):
 # ── Plotting ─────────────────────────────────────────────────────────────────
 
 
+def push_packet(perm_amp, perm_phase, amps, phs, hampel, ingest):
+    """
+    Filter the packet on the way in, then queue it.  This is the only place
+    packets enter the plot buffers, so the Hampel filter runs before any
+    rendering or statistics.  Returns False when the packet was dropped.
+
+    `ingest` tracks the subcarrier count of the stream.  render_plot stacks the
+    whole window into one array, so a packet with a different width (occasional
+    short capture) would break every frame after it — those are dropped and
+    counted instead.  Dropping them here also keeps the Hampel windows coherent.
+    """
+    width = ingest["width"]
+    if width is None:
+        ingest["width"] = len(amps)
+    elif len(amps) != width:
+        ingest["skipped"] += 1
+        return False
+
+    if "amplitude" in hampel:
+        amps = hampel["amplitude"].filter(amps)
+    if "phase" in hampel:
+        phs = hampel["phase"].filter(phs)
+    perm_amp.append(amps)
+    perm_phase.append(phs)
+    return True
+
+
 def init_figure(show_phase):
     plt.ion()
     if show_phase:
@@ -338,7 +374,7 @@ def init_figure(show_phase):
     return fig, ax_amp, ax_phs
 
 
-def render_plot(fig, ax_amp, ax_phs, perm_amp, perm_phase, subcarrier, window):
+def render_plot(fig, ax_amp, ax_phs, perm_amp, perm_phase, subcarrier, window, extra=""):
     if len(perm_amp) < 2:
         return
 
@@ -354,7 +390,7 @@ def render_plot(fig, ax_amp, ax_phs, perm_amp, perm_phase, subcarrier, window):
     ax_amp.clear()
     ax_amp.plot(xs, df_amp[:, sc], color="r", linewidth=0.9)
     ax_amp.set_ylabel("Amplitude")
-    ax_amp.set_title(f"Amplitude – subcarrier {sc}   (window {window}, {n} pkts)")
+    ax_amp.set_title(f"Amplitude – subcarrier {sc}   (window {window}, {n} pkts{extra})")
     ax_amp.set_xlim(0, window)
     ax_amp.grid(True, alpha=0.25)
 
@@ -389,6 +425,12 @@ def main():
 
     perm_amp = collections.deque(maxlen=args.window)
     perm_phase = collections.deque(maxlen=args.window)
+    ingest = {"width": None, "skipped": 0}
+
+    hampel = build_hampel_filters(args)
+    label_extra = f", {hampel_label(hampel)}" if hampel else ""
+    if hampel:
+        print(f"Hampel filter enabled: {hampel_label(hampel)}", file=sys.stderr)
 
     print_timer = WaitTimer(args.stats_rate)
     plot_timer = WaitTimer(1.0 / args.render_rate)
@@ -402,9 +444,7 @@ def main():
     # ── seed with first line (live mode) ──
     if first is not None:
         amps, phs = parse_live_line(first, args.csi_index)
-        if amps:
-            perm_amp.append(amps)
-            perm_phase.append(phs)
+        if amps and push_packet(perm_amp, perm_phase, amps, phs, hampel, ingest):
             total_packets += 1
             pkt_this_sec += 1
 
@@ -436,8 +476,9 @@ def main():
             if amps is None:
                 continue
 
-            perm_amp.append(amps)
-            perm_phase.append(phs)
+            if not push_packet(perm_amp, perm_phase, amps, phs, hampel, ingest):
+                continue
+
             total_packets += 1
             pkt_this_sec += 1
 
@@ -445,8 +486,14 @@ def main():
             if print_timer.check():
                 print_timer.update()
                 label = "replay" if is_csv else "live"
+                replaced = ""
+                if hampel:
+                    replaced = "   hampel: " + "  ".join(
+                        f"{ch} {flt.replaced}" for ch, flt in hampel.items()
+                    )
                 print(
-                    f"[{label}] {pkt_this_sec:>4d} pkt/s   total: {total_packets:>8d}",
+                    f"[{label}] {pkt_this_sec:>4d} pkt/s   "
+                    f"total: {total_packets:>8d}{replaced}",
                     file=sys.stderr,
                 )
                 pkt_this_sec = 0
@@ -462,6 +509,7 @@ def main():
                     perm_phase,
                     args.subcarrier,
                     args.window,
+                    label_extra,
                 )
 
             # ── CSV replay: honour timestamps ──
@@ -478,6 +526,14 @@ def main():
         close_fn()
         mode = "CSV replay" if is_csv else "live"
         print(f"[{mode}] Total packets processed: {total_packets}", file=sys.stderr)
+        if ingest["skipped"]:
+            print(
+                f"[{mode}] Skipped {ingest['skipped']} packets with a different "
+                f"subcarrier count (expected {ingest['width']})",
+                file=sys.stderr,
+            )
+        for channel, flt in hampel.items():
+            print(f"Hampel ({channel}): {flt.summary()}", file=sys.stderr)
         plt.close(fig)
 
 

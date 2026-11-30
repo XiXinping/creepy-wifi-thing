@@ -12,8 +12,14 @@ Examples:
     python csi_heatmap.py --csv csi_data.csv --display amplitude variance
     python csi_heatmap.py csi_data.csv --display amplitude turbulence --turbulence-window 30
     python csi_heatmap.py run1.csv run2.csv run3.csv --display amplitude turbulence
+    python csi_heatmap.py motion.csv --display amplitude packet-turbulence
     python csi_heatmap.py --live /dev/ttyACM1 --subcarrier-range 10:50
     idf.py monitor | python csi_heatmap.py --stdin --csi-column 25 --live
+
+Optional outlier removal (--hampel) runs at ingest, before any panel or rolling
+statistic is computed.  See filters.py for the details.
+    python csi_heatmap.py motion.csv --hampel
+    python csi_heatmap.py motion.csv --hampel --hampel-window 15 --hampel-threshold 3
 """
 
 from __future__ import annotations
@@ -30,6 +36,8 @@ from typing import Iterator
 import numpy as np
 import matplotlib
 import matplotlib.pyplot as plt
+
+from filters import add_hampel_arguments, build_hampel_filters, hampel_label
 
 try:
     import serial as pyserial
@@ -90,14 +98,19 @@ def parse_args():
         help="Timestamp column index in CSV (default: last)",
     )
 
+    # Outlier filtering — applied at ingest, i.e. before any analysis below.
+    add_hampel_arguments(p)
+
     # Display
     p.add_argument(
         "--display",
         nargs="+",
-        choices=["amplitude", "phase", "variance", "turbulence"],
+        choices=["amplitude", "phase", "variance", "turbulence", "packet-turbulence"],
         default=["amplitude", "phase"],
         help="Panels to show. 'variance' = rolling variance of amplitude, "
-        "'turbulence' = rolling std/mean of amplitude",
+        "'turbulence' = rolling std/mean of amplitude, "
+        "'packet-turbulence' = per-packet std/mean across the subcarriers "
+        "listed in --packet-subcarriers",
     )
     p.add_argument(
         "--variance-window",
@@ -110,6 +123,13 @@ def parse_args():
         type=int,
         default=20,
         help="Window (packets) used for rolling turbulence (default 20)",
+    )
+    p.add_argument(
+        "--packet-subcarriers",
+        default="4,8,13,18,23,28,36,41,46,51,56,60",
+        metavar="LO,HI,...",
+        help="Comma-separated subcarrier indices used by 'packet-turbulence' "
+        "(default 4,8,13,18,23,28,36,41,46,51,56,60)",
     )
 
     p.add_argument(
@@ -142,6 +162,7 @@ def parse_args():
     p.add_argument("--phase-colormap", default="twilight")
     p.add_argument("--variance-colormap", default="inferno")
     p.add_argument("--turbulence-colormap", default="magma")
+    p.add_argument("--packet-turbulence-colormap", default="magma")
     p.add_argument("--vmin-amp", type=float, default=None)
     p.add_argument("--vmax-amp", type=float, default=None)
     p.add_argument("--vmin-phase", type=float, default=-math.pi)
@@ -150,6 +171,8 @@ def parse_args():
     p.add_argument("--vmax-var", type=float, default=None)
     p.add_argument("--vmin-turb", type=float, default=None)
     p.add_argument("--vmax-turb", type=float, default=None)
+    p.add_argument("--vmin-pkt", type=float, default=None)
+    p.add_argument("--vmax-pkt", type=float, default=None)
 
     p.add_argument("--save", default=None, help="Save PNG/PDF (static mode only)")
     p.add_argument("--dpi", type=int, default=200)
@@ -200,6 +223,11 @@ def input_paths(args) -> list[str]:
     if args.csv:
         paths.append(args.csv)
     return paths
+
+
+def parse_subcarrier_list(spec: str) -> list[int]:
+    """Parse '4,8,13' (or '4:8:13') into [4, 8, 13]."""
+    return [int(x) for x in spec.replace(":", ",").split(",") if x.strip()]
 
 
 def open_input_source(args) -> tuple[Iterator, bool]:
@@ -356,14 +384,43 @@ def compute_rolling_turbulence(matrix: np.ndarray, window: int) -> np.ndarray:
     return out
 
 
+def compute_packet_turbulence(
+    matrix: np.ndarray, subcarriers: list[int]
+) -> np.ndarray:
+    """
+    matrix: shape (K, T). Computes one turbulence value per packet as
+    std/mean of amplitude across the listed subcarrier rows (out-of-range
+    indices are ignored). Returns a (1, T) strip.
+    """
+    idx = [i for i in subcarriers if 0 <= i < matrix.shape[0]]
+    if len(idx) < 2:
+        return np.zeros((1, matrix.shape[1]), dtype=np.float64)
+    sel = matrix[idx, :]
+    mean = sel.mean(axis=0)
+    std = sel.std(axis=0)
+    return (std / np.maximum(mean, 1e-9))[np.newaxis, :]
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Sliding time-window buffer
 # ═══════════════════════════════════════════════════════════════════════════
 
 
 class CsiBuffer:
-    def __init__(self, time_window: float):
+    """
+    Holds the packets currently in view.  Everything the renderer asks for
+    (amplitude, phase, rolling variance, turbulence, packet-turbulence) is read
+    out of here, so the optional Hampel filter is applied in push() — the one
+    place packets enter — and every analysis downstream sees cleaned data.
+    """
+
+    def __init__(
+        self,
+        time_window: float,
+        hampel: dict | None = None,
+    ):
         self.time_window = time_window
+        self.hampel = hampel or {}
         self.amps: collections.deque = collections.deque()
         self.phs: collections.deque = collections.deque()
         self.ts: collections.deque = collections.deque()
@@ -374,6 +431,10 @@ class CsiBuffer:
             self.K = len(amps)
         elif len(amps) != self.K or len(phs) != self.K:
             return False
+        if "amplitude" in self.hampel:
+            amps = self.hampel["amplitude"].filter(amps)
+        if "phase" in self.hampel:
+            phs = self.hampel["phase"].filter(phs)
         self.amps.append(np.asarray(amps, dtype=np.float64))
         self.phs.append(np.asarray(phs, dtype=np.float64))
         self.ts.append(float(ts))
@@ -400,9 +461,16 @@ class CsiBuffer:
         hi: int,
         var_window: int = 0,
         turb_window: int = 0,
+        pkt_subcarriers: list[int] | None = None,
     ) -> np.ndarray:
-        src = self.amps if kind in ("amplitude", "variance", "turbulence") else self.phs
+        src = (
+            self.phs
+            if kind == "phase"
+            else self.amps
+        )
         m = np.column_stack(list(src))
+        if kind == "packet-turbulence":
+            return compute_packet_turbulence(m, pkt_subcarriers or [])
         m = m[lo : hi + 1, :]
         if kind == "variance":
             m = compute_rolling_variance(m, var_window)
@@ -454,6 +522,14 @@ DISPLAY_CONFIG = {
         label="Std / mean of amplitude",
         title="Turbulence (σ/μ, rolling)",
     ),
+    "packet-turbulence": dict(
+        cmap_attr="packet_turbulence_colormap",
+        vmin_attr="vmin_pkt",
+        vmax_attr="vmax_pkt",
+        label="Std / mean across selected subcarriers",
+        title="Per-packet turbulence (σ/μ over fixed subcarriers)",
+        ylabel="Packet (1 row)",
+    ),
 }
 
 
@@ -477,7 +553,7 @@ def draw_or_update(image, ax, matrix, extent, mode, args, fig):
             vmin=getattr(args, cfg["vmin_attr"]),
             vmax=getattr(args, cfg["vmax_attr"]),
         )
-        ax.set_ylabel("Subcarrier index")
+        ax.set_ylabel(cfg.get("ylabel", "Subcarrier index"))
         ax.set_title(cfg["title"])
         cbar = fig.colorbar(image, ax=ax, pad=0.02)
         cbar.set_label(cfg["label"])
@@ -506,7 +582,9 @@ def run_live(args):
     src = paths[0] if paths else ""
     name_part = f"{Path(src).name} — " if is_csv and src else ""
     strip_brackets = is_csv or args.no_brackets
-    buf = CsiBuffer(args.time_window)
+    hampel = build_hampel_filters(args)
+    hampel_part = f"{hampel_label(hampel)}, " if hampel else ""
+    buf = CsiBuffer(args.time_window, hampel)
 
     sc_lo, sc_hi = (None, None)
     if args.subcarrier_range:
@@ -514,6 +592,8 @@ def run_live(args):
 
     fig, axes = build_figure(args.display)
     images = {m: None for m in args.display}
+
+    pkt_sc = parse_subcarrier_list(args.packet_subcarriers)
 
     total = 0
     render_period = max(1, int(round(1.0 / args.render_rate)))
@@ -542,18 +622,34 @@ def run_live(args):
 
             y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
             x_lo, x_hi = buf.x_extent_live()
-            extent = (x_lo, x_hi, y_lo, y_hi + 1)
 
             for idx, mode in enumerate(args.display):
-                m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
+                m = buf.matrix(
+                    mode,
+                    y_lo,
+                    y_hi,
+                    args.variance_window,
+                    args.turbulence_window,
+                    pkt_sc,
+                )
+                if mode == "packet-turbulence":
+                    y_lo_p, y_hi_p = 0, 1
+                else:
+                    y_lo_p, y_hi_p = y_lo, y_hi + 1
                 image, _ = draw_or_update(
-                    images[mode], axes[idx], m, extent, mode, args, fig
+                    images[mode],
+                    axes[idx],
+                    m,
+                    (x_lo, x_hi, y_lo_p, y_hi_p),
+                    mode,
+                    args,
+                    fig,
                 )
                 images[mode] = image
                 finalise_axes(
                     axes[idx],
-                    y_lo,
-                    y_hi,
+                    y_lo_p,
+                    y_hi_p - 1,
                     first_axis=(idx == len(args.display) - 1),
                     x_lo=-args.time_window,
                     x_hi=0.0,
@@ -561,7 +657,7 @@ def run_live(args):
 
             fig.suptitle(
                 f"{args.title} — {name_part}last {args.time_window:.0f} s, "
-                f"sc {y_lo}–{y_hi}, total={total}"
+                f"sc {y_lo}–{y_hi}, {hampel_part}total={total}"
             )
             fig.canvas.flush_events()
             plt.pause(0.01)
@@ -570,6 +666,8 @@ def run_live(args):
         print("\nStopped.", file=sys.stderr)
     finally:
         print(f"Total packets: {total}", file=sys.stderr)
+        for channel, flt in hampel.items():
+            print(f"Hampel ({channel}): {flt.summary()}", file=sys.stderr)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -577,9 +675,9 @@ def run_live(args):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def load_csv_file(path: str, args) -> tuple[CsiBuffer, int]:
+def load_csv_file(path: str, args, hampel: dict | None = None) -> tuple[CsiBuffer, int]:
     """Decode one CSV into a buffer. Returns (buffer, packet_count)."""
-    buf = CsiBuffer(time_window=float("inf"))
+    buf = CsiBuffer(time_window=float("inf"), hampel=hampel)
     total = 0
     for row in open_csv_source(path):
         decoded = decode_csv_row(row, args.csi_column, True)
@@ -606,16 +704,28 @@ def run_static(args):
         raise SystemExit("No input given. Pass a .csv path, a serial port, or --stdin.")
 
     entries: list[tuple[str, CsiBuffer, int]] = []
+    pkt_sc = parse_subcarrier_list(args.packet_subcarriers)
+    # Validate the flags once, then give every file its own filter state so one
+    # run's window median never leaks into the next file.
+    hampel_spec = build_hampel_filters(args)
     for path in paths:
+        hampel = build_hampel_filters(args)
         try:
-            buf, total = load_csv_file(path, args)
+            buf, total = load_csv_file(path, args, hampel)
         except OSError as exc:
             print(f"Warning: could not read {path}: {exc}", file=sys.stderr)
             continue
         if total == 0:
             print(f"Warning: no CSI rows parsed from {path}, skipping", file=sys.stderr)
             continue
-        print(f"Loaded {total} packets from {Path(path).name}", file=sys.stderr)
+        detail = ""
+        if hampel:
+            replaced = ", ".join(
+                f"{channel} {flt.replaced}/{flt.samples}"
+                for channel, flt in hampel.items()
+            )
+            detail = f", Hampel replaced {replaced}"
+        print(f"Loaded {total} packets from {Path(path).name}{detail}", file=sys.stderr)
         entries.append((path, buf, total))
 
     if not entries:
@@ -633,26 +743,35 @@ def run_static(args):
         y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
         x_lo, x_hi = buf.x_extent_static()
         t = list(buf.ts)
-        extent = (x_lo, x_hi, y_lo, y_hi + 1)
         for c, mode in enumerate(modes):
             ax = grid[r][c]
-            m = buf.matrix(mode, y_lo, y_hi, args.variance_window, args.turbulence_window)
-            draw_or_update(None, ax, m, extent, mode, args, fig)
+            m = buf.matrix(
+                mode, y_lo, y_hi, args.variance_window, args.turbulence_window, pkt_sc
+            )
+            if mode == "packet-turbulence":
+                y_lo_p, y_hi_p = 0, 1
+            else:
+                y_lo_p, y_hi_p = y_lo, y_hi + 1
+            draw_or_update(None, ax, m, (x_lo, x_hi, y_lo_p, y_hi_p), mode, args, fig)
             ax.set_xlim(x_lo, x_hi)
-            ax.set_ylim(y_lo, y_hi + 1)
+            ax.set_ylim(y_lo_p, y_hi_p)
             if n_rows > 1:
                 ax.set_title(f"{DISPLAY_CONFIG[mode]['title']} — {Path(path).name} ({total} pkts)")
             if r == n_rows - 1:
                 ax.set_xlabel("Time since start (s)" if t[-1] > 1e9 else "Packet index")
 
+    hampel_part = f", {hampel_label(hampel_spec)}" if hampel_spec else ""
     if n_rows > 1:
-        fig.suptitle(f"{args.title} — {n_rows} files")
+        fig.suptitle(f"{args.title} — {n_rows} files{hampel_part}")
     else:
         src_name = Path(entries[0][0]).name
         name_part = f"  —  {src_name}" if src_name else ""
         _, buf, total = entries[0]
         y_lo, y_hi = buf.subcarrier_bounds(sc_lo, sc_hi)
-        fig.suptitle(f"{args.title}{name_part}  —  sc {y_lo}–{y_hi}, {total} packets")
+        fig.suptitle(
+            f"{args.title}{name_part}  —  sc {y_lo}–{y_hi}, "
+            f"{total} packets{hampel_part}"
+        )
 
     fig.tight_layout()
 
