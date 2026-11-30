@@ -1,5 +1,5 @@
 {
-  "rust-analyzer.linkedProjects": ["csi-collection/Cargo.toml"],
+  "rust-analyzer.linkedProjects": ["creepy-wifi-thing/Cargo.toml"],
   "rust-analyzer.check.allTargets": false,
   "rust-analyzer.cargo.allTargets": false,
   "files.watcherExclude": {
