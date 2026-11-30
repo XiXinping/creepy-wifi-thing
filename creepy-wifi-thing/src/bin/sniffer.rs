@@ -51,10 +51,15 @@ use heapless::{Deque, Vec};
 use {esp_backtrace as _, esp_println as _};
 
 use micromath::F32Ext;
+use micromath::statistics::Variance;
 
-use creepy_wifi_thing::stats::{rolling_variance, temporal_turbulence, turbulence_variance};
+use creepy_wifi_thing::stats::{
+    rolling_variance, temporal_turbulence, turbulence, turbulence_variance,
+};
 
-use creepy_wifi_thing::{CSI_LEN, MAX_PACKETS, NUM_SUBCARRIERS};
+use creepy_wifi_thing::{
+    ALLOWED_SUBCARRIERS, CSI_LEN, MAX_PACKETS, NUM_ALLOWED_SUBCARRIERS, NUM_SUBCARRIERS,
+};
 extern crate alloc;
 
 /// Channel to lock. Must match the emitter's primary channel when pairing with one.
@@ -90,59 +95,128 @@ static AMPS: Mutex<
     core::cell::RefCell<heapless::Deque<Vec<f32, NUM_SUBCARRIERS>, MAX_PACKETS>>,
 > = Mutex::new(core::cell::RefCell::new(Deque::new()));
 
-fn on_csi(packet: &CsiPacket) {
-    if let Some(header) = packet.frame.header
-        && let Some(mac) = EMITTER_MAC
-        && header.addr2 != mac
-    {
-        return;
-    }
-    //packet.clone().print_csi_w_metadata();
-    let csi_bytes: Vec<i8, CSI_LEN> = match packet.frame.payload.clone() {
-        CsiPayload::EspRaw { bytes, .. } => {
-            if bytes.len() < CSI_LEN {
-                return;
+static PKT_TURBS: Mutex<
+    CriticalSectionRawMutex,
+    core::cell::RefCell<heapless::Deque<f32, MAX_PACKETS>>,
+> = Mutex::new(core::cell::RefCell::new(Deque::new()));
+
+//fn on_csi(packet: &CsiPacket) {
+//    if let Some(header) = packet.frame.header
+//        && let Some(mac) = EMITTER_MAC
+//        && header.addr2 != mac
+//    {
+//        return;
+//    }
+//    //packet.clone().print_csi_w_metadata();
+//    let csi_bytes: Vec<i8, CSI_LEN> = match packet.frame.payload.clone() {
+//        CsiPayload::EspRaw { bytes, .. } => {
+//            if bytes.len() < CSI_LEN {
+//                return;
+//            }
+//            Vec::from_slice(&bytes[0..CSI_LEN]).unwrap()
+//        }
+//        _ => return,
+//    };
+//
+//    // Iterate over each complex value and compute the amplitude for each subcarrier.
+//    let amps: Vec<f32, NUM_SUBCARRIERS> = csi_bytes
+//        .chunks_exact(2)
+//        .map(|c| ((c[0] as f32 * c[0] as f32) + (c[1] as f32 * c[1] as f32)).sqrt())
+//        .collect();
+//
+//    CSI_DATA.lock(|cell| {
+//        let mut csi_matrix = cell.borrow_mut();
+//        if csi_matrix.is_full() {
+//            csi_matrix.pop_front();
+//        }
+//        let _ = csi_matrix.push_back(csi_bytes);
+//    });
+//
+//    AMPS.lock(|cell| {
+//        let mut amp_matrix = cell.borrow_mut();
+//        if amp_matrix.is_full() {
+//            amp_matrix.pop_front();
+//        }
+//        let _ = amp_matrix.push_back(amps);
+//        let contig_amp_matrix = &amp_matrix.make_contiguous();
+//        let turb_var =
+//            turbulence_variance(&contig_amp_matrix.get(..50).unwrap_or(contig_amp_matrix));
+//        println!("Turb Var: {:.5}", turb_var);
+//    });
+//}
+
+use embassy_time::Instant;
+
+async fn csi_task(mut client: CsiNodeClient) {
+    let mut pkt_turbs: Deque<f32, MAX_PACKETS> = Deque::new();
+    let mut count: u32 = 0;
+    let mut rate_count: u32 = 0;
+    let mut last_rate_time = Instant::now();
+
+    loop {
+        let packet = client.next_csi_packet().await;
+        if let Some(header) = packet.frame.header
+            && let Some(mac) = EMITTER_MAC
+            && header.addr2 != mac
+        {
+            continue;
+        }
+        let CsiPayload::EspRaw { bytes, .. } = &packet.frame.payload else {
+            continue;
+        };
+        let amps: Vec<f32, NUM_SUBCARRIERS> = bytes[..CSI_LEN]
+            .chunks_exact(2)
+            .map(|c| {
+                let (a, b) = (c[0] as f32, c[1] as f32);
+                (a * a + b * b).sqrt()
+            })
+            .collect();
+
+        let allowed_amps: Vec<f32, NUM_ALLOWED_SUBCARRIERS> = amps
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| ALLOWED_SUBCARRIERS.contains(index))
+            .map(|(_, value)| *value)
+            .collect();
+
+        let pkt_turb = turbulence(&allowed_amps);
+
+        // Throw out any NaNs
+        if !pkt_turb.is_finite() {
+            continue;
+        }
+        if pkt_turbs.is_full() {
+            pkt_turbs.pop_front();
+        }
+        let _ = pkt_turbs.push_back(pkt_turb);
+        count += 1;
+        rate_count += 1;
+
+        if count % MAX_PACKETS as u32 == 0 && pkt_turbs.len() >= 2 {
+            let turb_var = pkt_turbs.make_contiguous().variance();
+
+            // Compute packets/sec over the last 50-packet window
+            let elapsed = last_rate_time.elapsed();
+            let millis = elapsed.as_millis();
+            let pps = if millis > 0 {
+                rate_count as f64 * 1000.0 / millis as f64
+            } else {
+                0.0
+            };
+
+            println!("Turbulence Variance: {}", turb_var);
+            //println!("Packet Rate: {:.1} pps", pps);
+            if turb_var > 0.0016 {
+                println!("MOTION DETECTED!");
+                println!("\x1b[32mMOTION DETECTED!\x1b[0m");
+            } else {
+                println!("\x1b[33mMotion NOT Detected!\x1b[0m");
             }
-            Vec::from_slice(&bytes[0..CSI_LEN]).unwrap()
+
+            rate_count = 0;
+            last_rate_time = Instant::now();
         }
-        _ => return,
-    };
-
-    // Iterate over each complex value and compute the amplitude for each subcarrier.
-    let amps: Vec<f32, NUM_SUBCARRIERS> = csi_bytes
-        .chunks_exact(2)
-        .map(|c| ((c[0] as f32 * c[0] as f32) + (c[1] as f32 * c[1] as f32)).sqrt())
-        .collect();
-
-    CSI_DATA.lock(|cell| {
-        let mut csi_matrix = cell.borrow_mut();
-        if csi_matrix.is_full() {
-            csi_matrix.pop_front();
-        }
-        let _ = csi_matrix.push_back(csi_bytes);
-    });
-
-    AMPS.lock(|cell| {
-        let mut amp_matrix = cell.borrow_mut();
-        if amp_matrix.is_full() {
-            amp_matrix.pop_front();
-        }
-        let _ = amp_matrix.push_back(amps);
-        let turb_var = turbulence_variance(amp_matrix.make_contiguous());
-        println!("Turbulence Variance: {}", turb_var);
-    });
-}
-
-async fn report_task() {
-    //loop {
-    //    AMPS.lock(|cell| {
-    //        let mut csi_matrix = cell.borrow_mut();
-    //        let turbulence_variance = turbulence_variance(csi_matrix.make_contiguous());
-    //        //println!("Turbulence Variance: {}", turbulence_variance)
-    //    });
-    //
-    //    Timer::after(Duration::from_secs(1)).await;
-    //}
+    }
 }
 
 /// HE-LTF acquisition exists only on the 802.11ax parts.
@@ -171,7 +245,7 @@ async fn main(spawner: Spawner) -> ! {
         CHANNEL
     );
 
-    let mut node_handle = CsiNodeClient::new();
+    let node_handle = CsiNodeClient::new();
     let hardware = NodeHardware::new(controller);
     let mut sniffer = WifiSnifferConfig::default().with_channel(CHANNEL);
     match REPORTING {
@@ -185,9 +259,9 @@ async fn main(spawner: Spawner) -> ! {
     let mut node = CsiNode::sniffer(sniffer, setup, hardware);
     node.set_protocol(esp_radio::wifi::Protocol::N);
 
-    set_csi_callback(on_csi);
-    let _ = &mut node_handle;
-    join(node.run(), report_task()).await;
+    //set_csi_callback(on_csi);
+    //let _ = &mut node_handle;
+    join(node.run(), csi_task(node_handle)).await;
 
     loop {
         println!("Sniffer stopped");

@@ -14,12 +14,24 @@ pub fn turbulence(amps: &[f32]) -> f32 {
     std_dev / mean
 }
 
-pub fn turbulence_variance(csi_matrix: &[Vec<f32, NUM_SUBCARRIERS>]) -> f32 {
-    csi_matrix
-        .iter()
-        .map(|pkt| turbulence(pkt.as_slice()))
-        .collect::<Vec<f32, MAX_PACKETS>>()
-        .variance()
+pub fn turbulence_variance(amp_matrix: &[Vec<f32, NUM_SUBCARRIERS>]) -> f32 {
+    let mut count: u32 = 0;
+    let mut mean: f32 = 0.0;
+    let mut sum_sq: f32 = 0.0;
+
+    for pkt in amp_matrix {
+        let pkt_turb = turbulence(pkt.as_slice());
+
+        count += 1;
+        mean += (pkt_turb - mean) / count as f32;
+        sum_sq += (pkt_turb - mean) * (pkt_turb - mean);
+    }
+
+    if count < 2 {
+        0.0
+    } else {
+        sum_sq / (count - 1) as f32
+    }
 }
 
 pub fn temporal_turbulence(csi_matrix: &[Vec<f32, NUM_SUBCARRIERS>]) -> Vec<f32, NUM_SUBCARRIERS> {
