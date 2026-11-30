@@ -52,9 +52,9 @@ use {esp_backtrace as _, esp_println as _};
 
 use micromath::F32Ext;
 
-use creepy_wifi_thing::stats;
+use creepy_wifi_thing::stats::{rolling_variance, temporal_turbulence, turbulence_variance};
 
-use crate::{CSI_LEN, MAX_PACKETS, NUM_SUBCARRIERS};
+use creepy_wifi_thing::{CSI_LEN, MAX_PACKETS, NUM_SUBCARRIERS};
 extern crate alloc;
 
 /// Channel to lock. Must match the emitter's primary channel when pairing with one.
@@ -73,7 +73,7 @@ const HE20: bool = false;
 /// How many distinct transmitters to track.
 const MAX_SOURCES: usize = 4;
 
-const EMITTER_MAC: Option<[u8; 6]> = Some([0x10, 0xBD, 0xA3, 0xAE, 0x7B, 0x04]);
+const EMITTER_MAC: Option<[u8; 6]> = Some([0x10, 0xBD, 0xA3, 0xAD, 0x9F, 0xC8]);
 
 static WIFI_CONTROLLER: static_cell::StaticCell<WifiController<'static>> =
     static_cell::StaticCell::new();
@@ -97,7 +97,7 @@ fn on_csi(packet: &CsiPacket) {
     {
         return;
     }
-    packet.clone().print_csi_w_metadata();
+    //packet.clone().print_csi_w_metadata();
     let csi_bytes: Vec<i8, CSI_LEN> = match packet.frame.payload.clone() {
         CsiPayload::EspRaw { bytes, .. } => {
             if bytes.len() < CSI_LEN {
@@ -111,27 +111,39 @@ fn on_csi(packet: &CsiPacket) {
     // Iterate over each complex value and compute the amplitude for each subcarrier.
     let amps: Vec<f32, NUM_SUBCARRIERS> = csi_bytes
         .chunks_exact(2)
-        .map(|c| (c[0] as f32 * c[0] as f32 + c[1] as f32 + c[1] as f32).sqrt())
+        .map(|c| ((c[0] as f32 * c[0] as f32) + (c[1] as f32 * c[1] as f32)).sqrt())
         .collect();
 
     CSI_DATA.lock(|cell| {
-        let mut deque = cell.borrow_mut();
-        if deque.is_full() {
-            deque.pop_front();
+        let mut csi_matrix = cell.borrow_mut();
+        if csi_matrix.is_full() {
+            csi_matrix.pop_front();
         }
-        let _ = deque.push_back(csi_bytes);
+        let _ = csi_matrix.push_back(csi_bytes);
     });
 
     AMPS.lock(|cell| {
-        let mut deque = cell.borrow_mut();
-        if deque.is_full() {
-            deque.pop_front();
+        let mut amp_matrix = cell.borrow_mut();
+        if amp_matrix.is_full() {
+            amp_matrix.pop_front();
         }
-        let _ = deque.push_back(amps);
+        let _ = amp_matrix.push_back(amps);
+        let turb_var = turbulence_variance(amp_matrix.make_contiguous());
+        println!("Turbulence Variance: {}", turb_var);
     });
 }
 
-async fn report_task() {}
+async fn report_task() {
+    //loop {
+    //    AMPS.lock(|cell| {
+    //        let mut csi_matrix = cell.borrow_mut();
+    //        let turbulence_variance = turbulence_variance(csi_matrix.make_contiguous());
+    //        //println!("Turbulence Variance: {}", turbulence_variance)
+    //    });
+    //
+    //    Timer::after(Duration::from_secs(1)).await;
+    //}
+}
 
 /// HE-LTF acquisition exists only on the 802.11ax parts.
 fn csi_config() -> CsiConfig {

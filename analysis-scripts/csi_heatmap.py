@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
 csi_heatmap.py — Heatmap of CSI amplitude / phase / amplitude-variance /
-turbulence (std/mean) over time × subcarrier.
+turbulence (std/mean) over time × subcarrier, plus single-row panels for the
+per-packet turbulence and its rolling variance.
 
 Input:  CSV file, serial port, or stdin pipe.
 Output: stacked matplotlib panels (amplitude, phase, rolling variance,
-and/or rolling turbulence).
+rolling turbulence, and/or the per-packet turbulence views).
 
 Examples:
     python csi_heatmap.py csi_data.csv
@@ -13,6 +14,7 @@ Examples:
     python csi_heatmap.py csi_data.csv --display amplitude turbulence --turbulence-window 30
     python csi_heatmap.py run1.csv run2.csv run3.csv --display amplitude turbulence
     python csi_heatmap.py motion.csv --display amplitude packet-turbulence
+    python csi_heatmap.py motion.csv --display packet-turbulence-variance --packet-variance-window 40
     python csi_heatmap.py --live /dev/ttyACM1 --subcarrier-range 10:50
     idf.py monitor | python csi_heatmap.py --stdin --csi-column 25 --live
 
@@ -105,12 +107,21 @@ def parse_args():
     p.add_argument(
         "--display",
         nargs="+",
-        choices=["amplitude", "phase", "variance", "turbulence", "packet-turbulence"],
+        choices=[
+            "amplitude",
+            "phase",
+            "variance",
+            "turbulence",
+            "packet-turbulence",
+            "packet-turbulence-variance",
+        ],
         default=["amplitude", "phase"],
         help="Panels to show. 'variance' = rolling variance of amplitude, "
         "'turbulence' = rolling std/mean of amplitude, "
         "'packet-turbulence' = per-packet std/mean across the subcarriers "
-        "listed in --packet-subcarriers",
+        "listed in --packet-subcarriers, "
+        "'packet-turbulence-variance' = rolling variance of that per-packet "
+        "turbulence (window from --packet-variance-window)",
     )
     p.add_argument(
         "--variance-window",
@@ -130,6 +141,13 @@ def parse_args():
         metavar="LO,HI,...",
         help="Comma-separated subcarrier indices used by 'packet-turbulence' "
         "(default 4,8,13,18,23,28,36,41,46,51,56,60)",
+    )
+    p.add_argument(
+        "--packet-variance-window",
+        type=int,
+        default=20,
+        help="Window (packets) used for the rolling variance of the "
+        "per-packet turbulence in 'packet-turbulence-variance' (default 20)",
     )
 
     p.add_argument(
@@ -163,6 +181,7 @@ def parse_args():
     p.add_argument("--variance-colormap", default="inferno")
     p.add_argument("--turbulence-colormap", default="magma")
     p.add_argument("--packet-turbulence-colormap", default="magma")
+    p.add_argument("--packet-variance-colormap", default="inferno")
     p.add_argument("--vmin-amp", type=float, default=None)
     p.add_argument("--vmax-amp", type=float, default=None)
     p.add_argument("--vmin-phase", type=float, default=-math.pi)
@@ -173,12 +192,21 @@ def parse_args():
     p.add_argument("--vmax-turb", type=float, default=None)
     p.add_argument("--vmin-pkt", type=float, default=None)
     p.add_argument("--vmax-pkt", type=float, default=None)
+    p.add_argument("--vmin-pktvar", type=float, default=None)
+    p.add_argument("--vmax-pktvar", type=float, default=None)
 
     p.add_argument("--save", default=None, help="Save PNG/PDF (static mode only)")
     p.add_argument("--dpi", type=int, default=200)
     p.add_argument("--title", default="CSI Heatmap")
 
-    return p.parse_args()
+    args = p.parse_args()
+    for name in ("variance_window", "turbulence_window", "packet_variance_window"):
+        if getattr(args, name) < 1:
+            raise SystemExit(
+                f"--{name.replace('_', '-')} must be at least 1 packet "
+                f"(got {getattr(args, name)})."
+            )
+    return args
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -401,6 +429,20 @@ def compute_packet_turbulence(
     return (std / np.maximum(mean, 1e-9))[np.newaxis, :]
 
 
+def compute_packet_turbulence_variance(
+    matrix: np.ndarray, subcarriers: list[int], window: int
+) -> np.ndarray:
+    """
+    matrix: shape (K, T).  Reduces every packet to a single turbulence value
+    (see compute_packet_turbulence) and then takes the rolling variance of that
+    one-packet-per-column series over the previous min(window, t+1) packets.
+    Returns a (1, T) strip, i.e. one row for the whole time window.
+    """
+    return compute_rolling_variance(
+        compute_packet_turbulence(matrix, subcarriers), window
+    )
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Sliding time-window buffer
 # ═══════════════════════════════════════════════════════════════════════════
@@ -409,9 +451,10 @@ def compute_packet_turbulence(
 class CsiBuffer:
     """
     Holds the packets currently in view.  Everything the renderer asks for
-    (amplitude, phase, rolling variance, turbulence, packet-turbulence) is read
-    out of here, so the optional Hampel filter is applied in push() — the one
-    place packets enter — and every analysis downstream sees cleaned data.
+    (amplitude, phase, rolling variance, turbulence, packet-turbulence and its
+    rolling variance) is read out of here, so the optional Hampel filter is
+    applied in push() — the one place packets enter — and every analysis
+    downstream sees cleaned data.
     """
 
     def __init__(
@@ -462,6 +505,7 @@ class CsiBuffer:
         var_window: int = 0,
         turb_window: int = 0,
         pkt_subcarriers: list[int] | None = None,
+        pkt_var_window: int = 0,
     ) -> np.ndarray:
         src = (
             self.phs
@@ -471,6 +515,10 @@ class CsiBuffer:
         m = np.column_stack(list(src))
         if kind == "packet-turbulence":
             return compute_packet_turbulence(m, pkt_subcarriers or [])
+        if kind == "packet-turbulence-variance":
+            return compute_packet_turbulence_variance(
+                m, pkt_subcarriers or [], pkt_var_window
+            )
         m = m[lo : hi + 1, :]
         if kind == "variance":
             m = compute_rolling_variance(m, var_window)
@@ -513,14 +561,16 @@ DISPLAY_CONFIG = {
         vmin_attr="vmin_var",
         vmax_attr="vmax_var",
         label="Variance of amplitude",
-        title="Amplitude variance (rolling)",
+        title="Amplitude variance, rolling",
+        window_attr="variance_window",
     ),
     "turbulence": dict(
         cmap_attr="turbulence_colormap",
         vmin_attr="vmin_turb",
         vmax_attr="vmax_turb",
         label="Std / mean of amplitude",
-        title="Turbulence (σ/μ, rolling)",
+        title="Turbulence (σ/μ), rolling",
+        window_attr="turbulence_window",
     ),
     "packet-turbulence": dict(
         cmap_attr="packet_turbulence_colormap",
@@ -530,7 +580,30 @@ DISPLAY_CONFIG = {
         title="Per-packet turbulence (σ/μ over fixed subcarriers)",
         ylabel="Packet (1 row)",
     ),
+    "packet-turbulence-variance": dict(
+        cmap_attr="packet_variance_colormap",
+        vmin_attr="vmin_pktvar",
+        vmax_attr="vmax_pktvar",
+        label="Variance of per-packet turbulence",
+        title="Per-packet turbulence variance, rolling",
+        ylabel="Packet (1 row)",
+        window_attr="packet_variance_window",
+    ),
 }
+
+# Modes that collapse every subcarrier into a single row, so their y-axis is a
+# packet index 0..1 rather than the subcarrier range.
+SINGLE_ROW_MODES = ("packet-turbulence", "packet-turbulence-variance")
+
+
+def panel_title(mode: str, args) -> str:
+    """Panel title, naming the packet window for the rolling modes."""
+    cfg = DISPLAY_CONFIG[mode]
+    title = cfg["title"]
+    window_attr = cfg.get("window_attr")
+    if window_attr:
+        title = f"{title} ({getattr(args, window_attr)} pkts)"
+    return title
 
 
 def build_figure(display_modes):
@@ -554,7 +627,7 @@ def draw_or_update(image, ax, matrix, extent, mode, args, fig):
             vmax=getattr(args, cfg["vmax_attr"]),
         )
         ax.set_ylabel(cfg.get("ylabel", "Subcarrier index"))
-        ax.set_title(cfg["title"])
+        ax.set_title(panel_title(mode, args))
         cbar = fig.colorbar(image, ax=ax, pad=0.02)
         cbar.set_label(cfg["label"])
         return image, cbar
@@ -628,11 +701,12 @@ def run_live(args):
                     mode,
                     y_lo,
                     y_hi,
-                    args.variance_window,
-                    args.turbulence_window,
-                    pkt_sc,
+                    var_window=args.variance_window,
+                    turb_window=args.turbulence_window,
+                    pkt_subcarriers=pkt_sc,
+                    pkt_var_window=args.packet_variance_window,
                 )
-                if mode == "packet-turbulence":
+                if mode in SINGLE_ROW_MODES:
                     y_lo_p, y_hi_p = 0, 1
                 else:
                     y_lo_p, y_hi_p = y_lo, y_hi + 1
@@ -746,9 +820,15 @@ def run_static(args):
         for c, mode in enumerate(modes):
             ax = grid[r][c]
             m = buf.matrix(
-                mode, y_lo, y_hi, args.variance_window, args.turbulence_window, pkt_sc
+                mode,
+                y_lo,
+                y_hi,
+                var_window=args.variance_window,
+                turb_window=args.turbulence_window,
+                pkt_subcarriers=pkt_sc,
+                pkt_var_window=args.packet_variance_window,
             )
-            if mode == "packet-turbulence":
+            if mode in SINGLE_ROW_MODES:
                 y_lo_p, y_hi_p = 0, 1
             else:
                 y_lo_p, y_hi_p = y_lo, y_hi + 1
@@ -756,7 +836,7 @@ def run_static(args):
             ax.set_xlim(x_lo, x_hi)
             ax.set_ylim(y_lo_p, y_hi_p)
             if n_rows > 1:
-                ax.set_title(f"{DISPLAY_CONFIG[mode]['title']} — {Path(path).name} ({total} pkts)")
+                ax.set_title(f"{panel_title(mode, args)} — {Path(path).name} ({total} pkts)")
             if r == n_rows - 1:
                 ax.set_xlabel("Time since start (s)" if t[-1] > 1e9 else "Packet index")
 
