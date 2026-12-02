@@ -46,8 +46,9 @@ use esp_csi_rs::logging::logging::{LogMode, init_logger};
 use esp_csi_rs::{CsiNode, EmitterConfig, EmitterPhy, NodeHardware};
 use esp_hal::clock::CpuClock;
 use esp_hal::timer::timg::TimerGroup;
+use esp_println::println;
 use esp_radio::wifi::WifiController;
-use {defmt_rtt as _, esp_backtrace as _};
+use {esp_backtrace as _, esp_println as _};
 
 extern crate alloc;
 
@@ -106,7 +107,7 @@ async fn main(spawner: Spawner) -> ! {
         emitter = emitter.with_dst_mac(mac);
     }
 
-    log_ln!(
+    println!(
         "Starting emitter (sensing transmitter) — channel {}, {} ms period",
         CHANNEL,
         PERIOD.as_millis()
@@ -119,7 +120,7 @@ async fn main(spawner: Spawner) -> ! {
     node.run().await;
 
     loop {
-        log_ln!("Emitter stopped after {} s", started.elapsed().as_secs());
+        println!("Emitter stopped after {} s", started.elapsed().as_secs());
         Timer::after(Duration::from_secs(5)).await;
     }
 }

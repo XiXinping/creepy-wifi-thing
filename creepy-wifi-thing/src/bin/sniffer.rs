@@ -53,13 +53,10 @@ use {esp_backtrace as _, esp_println as _};
 use micromath::F32Ext;
 use micromath::statistics::Variance;
 
-use creepy_wifi_thing::stats::{
-    rolling_variance, temporal_turbulence, turbulence, turbulence_variance,
-};
+use creepy_wifi_thing::stats::{rolling_variance, temporal_turbulence, turbulence_variance};
 
-use creepy_wifi_thing::{
-    ALLOWED_SUBCARRIERS, CSI_LEN, MAX_PACKETS, NUM_ALLOWED_SUBCARRIERS, NUM_SUBCARRIERS,
-};
+use creepy_wifi_thing::nbvi::{self, Amps, Band, CALIB_PACKETS, MV_WINDOW, band_turbulence};
+use creepy_wifi_thing::{CSI_LEN, MAX_PACKETS, NUM_SUBCARRIERS};
 extern crate alloc;
 
 /// Channel to lock. Must match the emitter's primary channel when pairing with one.
@@ -147,39 +144,102 @@ static PKT_TURBS: Mutex<
 
 use embassy_time::Instant;
 
-async fn csi_task(mut client: CsiNodeClient) {
-    let mut pkt_turbs: Deque<f32, MAX_PACKETS> = Deque::new();
-    let mut count: u32 = 0;
-    let mut rate_count: u32 = 0;
-    let mut last_rate_time = Instant::now();
+// internal APIs from esp-idf phy, found by espectre
+unsafe extern "C" {
+    fn phy_force_rx_gain(force_en: i32, force_value: i32);
+    fn phy_fft_scale_force(force_en: bool, force_value: u8);
+}
 
+const GAIN_LOCK_PACKETS: i32 = 300;
+const MIN_SAFE_AGC: i32 = 30;
+
+static CALIB_BUF: static_cell::ConstStaticCell<[Amps; CALIB_PACKETS]> =
+    static_cell::ConstStaticCell::new([[0; NUM_SUBCARRIERS]; CALIB_PACKETS]);
+
+async fn next_amps(client: &mut CsiNodeClient) -> (Amps, Option<(u8, i8)>) {
     loop {
         let packet = client.next_csi_packet().await;
-        if let Some(header) = packet.frame.header
-            && let Some(mac) = EMITTER_MAC
-            && header.addr2 != mac
-        {
+        if EMITTER_MAC.is_some() && packet.frame.transmitter() != EMITTER_MAC {
             continue;
         }
         let CsiPayload::EspRaw { bytes, .. } = &packet.frame.payload else {
             continue;
         };
-        let amps: Vec<f32, NUM_SUBCARRIERS> = bytes[..CSI_LEN]
-            .chunks_exact(2)
-            .map(|c| {
-                let (a, b) = (c[0] as f32, c[1] as f32);
-                (a * a + b * b).sqrt()
-            })
-            .collect();
+        if bytes.len() < CSI_LEN {
+            continue;
+        }
+        return (nbvi::amps(&bytes[..CSI_LEN]), packet.rx_gain);
+    }
+}
 
-        let allowed_amps: Vec<f32, NUM_ALLOWED_SUBCARRIERS> = amps
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| ALLOWED_SUBCARRIERS.contains(index))
-            .map(|(_, value)| *value)
-            .collect();
+async fn lock_gain(client: &mut CsiNodeClient) -> bool {
+    let (mut agc, mut fft, mut n) = (0i32, 0i32, 0i32);
+    while n < GAIN_LOCK_PACKETS {
+        if let (_, Some((a, f))) = next_amps(client).await {
+            agc += a as i32;
+            fft += f as i32;
+            n += 1;
+        }
+    }
+    let (agc, fft) = (agc / n, fft / n);
+    if agc < MIN_SAFE_AGC {
+        println!(
+            "Gain lock skipped: AGC {} < {} (too close to emitter)",
+            agc, MIN_SAFE_AGC
+        );
+        return false;
+    }
+    unsafe {
+        phy_fft_scale_force(true, fft as i8 as u8);
+        phy_force_rx_gain(1, agc);
+    }
+    println!("Gain locked: AGC {}, FFT {}", agc, fft);
+    true
+}
 
-        let pkt_turb = turbulence(&allowed_amps);
+fn unlock_gain() {
+    unsafe {
+        phy_force_rx_gain(0, 0);
+        phy_fft_scale_force(false, 0);
+    }
+    println!("Gain unlocked");
+}
+
+async fn pipeline(mut client: CsiNodeClient) {
+    let locked = lock_gain(&mut client).await;
+
+    let buf = CALIB_BUF.take();
+    let (mut agc_min, mut agc_max) = (u8::MAX, 0u8);
+    for row in buf.iter_mut() {
+        let gain;
+        (*row, gain) = next_amps(&mut client).await;
+        if let Some((agc, _)) = gain {
+            (agc_min, agc_max) = (agc_min.min(agc), agc_max.max(agc));
+        }
+    }
+    println!("Baseline AGC range: {}..={}", agc_min, agc_max);
+    let calibration = nbvi::calibrate(buf);
+
+    if locked {
+        unlock_gain();
+    }
+    let Some((band, threshold)) = calibration else {
+        panic!("NBVI calibration produced no band");
+    };
+    println!("NBVI band: {:?}, threshold: {}", band.as_slice(), threshold);
+
+    csi_task(client, band, threshold).await;
+}
+
+async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
+    let mut pkt_turbs: Deque<f32, MV_WINDOW> = Deque::new();
+    let mut count: u32 = 0;
+    let mut rate_count: u32 = 0;
+    let mut last_rate_time = Instant::now();
+
+    loop {
+        let (amps, _) = next_amps(&mut client).await;
+        let pkt_turb = band_turbulence(&amps, &band);
 
         // Throw out any NaNs
         if !pkt_turb.is_finite() {
@@ -192,7 +252,7 @@ async fn csi_task(mut client: CsiNodeClient) {
         count += 1;
         rate_count += 1;
 
-        if count % MAX_PACKETS as u32 == 0 && pkt_turbs.len() >= 2 {
+        if count % MV_WINDOW as u32 == 0 && pkt_turbs.len() >= 2 {
             let turb_var = pkt_turbs.make_contiguous().variance();
 
             // Compute packets/sec over the last 50-packet window
@@ -204,9 +264,12 @@ async fn csi_task(mut client: CsiNodeClient) {
                 0.0
             };
 
-            println!("Turbulence Variance: {}", turb_var);
+            println!(
+                "Turbulence Variance: {} (threshold {})",
+                turb_var, threshold
+            );
             //println!("Packet Rate: {:.1} pps", pps);
-            if turb_var > 0.0016 {
+            if turb_var > threshold {
                 println!("MOTION DETECTED!");
                 println!("\x1b[32mMOTION DETECTED!\x1b[0m");
             } else {
@@ -261,7 +324,7 @@ async fn main(spawner: Spawner) -> ! {
 
     //set_csi_callback(on_csi);
     //let _ = &mut node_handle;
-    join(node.run(), csi_task(node_handle)).await;
+    join(node.run(), pipeline(node_handle)).await;
 
     loop {
         println!("Sniffer stopped");

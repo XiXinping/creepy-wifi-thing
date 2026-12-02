@@ -28,6 +28,10 @@ path = "src/bin/sniffer.rs"
 harness = false
 name    = "hello_test"
 
+[[test]]
+harness = false
+name    = "nbvi_test"
+
 [lib]
 test = false
 
@@ -126,3 +130,6 @@ codegen-units = 1
 debug         = 2
 lto           = 'fat'
 opt-level     = 's'
+
+[patch.crates-io]
+esp-csi-rs = { path = "vendor/esp-csi-rs" }
