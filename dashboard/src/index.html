@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sniffer</title>
+<link rel="preload" href="/display.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+  @font-face { font-family: "Bodoni Moda Variable"; font-weight: 400 900; font-display: swap; src: url(/display.woff2) format("woff2-variations"); }
+  @font-face { font-family: "Atkinson Hyperlegible Next Variable"; font-weight: 200 800; font-display: swap; src: url(/body.woff2) format("woff2-variations"); }
+
+  /* site/src/styles/tokens.css */
+  :root {
+    --deep: #0a2142;
+    --wash: #6e93b8;
+    --bloom: #e8f1f8;
+    --enig: #dda878;
+    --display: "Bodoni Moda Variable", "Bodoni Moda", Didot, serif;
+    --body: "Atkinson Hyperlegible Next Variable", system-ui, sans-serif;
+    --s0: 1rem;
+    --s1: 1.25rem;
+    --s3: 1.953rem;
+    --gutter: clamp(16px, 5vw, 80px);
+    --rule: color-mix(in srgb, var(--wash) 25%, transparent);
+    --state: var(--bloom);
+
+    font-size: 18px;
+    font-family: var(--body);
+    font-variant-numeric: tabular-nums;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+    color: var(--bloom);
+    background: var(--deep);
+    color-scheme: dark;
+  }
+  :root[data-state="motion"] { --state: var(--enig); }
+  :root[data-state="idle"] { --state: var(--wash); }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100vh; height: 100svh; display: flex; flex-direction: column; overflow: hidden; }
+
+  header {
+    display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between;
+    gap: var(--s0) 3rem; padding: calc(var(--gutter) * .4) var(--gutter) calc(var(--s0) / 2);
+  }
+  h1 {
+    margin: 0; color: var(--state);
+    font-family: var(--display); font-weight: 500;
+    font-size: clamp(2.5rem, min(8vw, 9vh), 6rem); line-height: .9;
+    transition: color .3s;
+  }
+  .reading { display: flex; flex-wrap: wrap; gap: var(--s0) 2.5rem; }
+
+  dl { margin: 0; }
+  dt { color: var(--wash); font-size: .8rem; font-weight: 500; }
+  dd { margin: 0; font-size: var(--s3); line-height: 1.2; white-space: nowrap; }
+  dd small { font-size: .5em; color: var(--wash); margin-left: .15em; }
+
+  figure { position: relative; flex: 1 1 0; margin: var(--s0) var(--gutter) 0; min-height: 80px; }
+  svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; overflow: visible; }
+  svg text {
+    font: 500 13px var(--body); fill: color-mix(in srgb, var(--bloom) 75%, transparent);
+    paint-order: stroke; stroke: var(--deep); stroke-width: 4px; stroke-linejoin: round;
+  }
+  .exposure { fill: color-mix(in srgb, var(--wash) 12%, transparent); }
+  .over { fill: color-mix(in srgb, var(--enig) 85%, transparent); }
+  .line { fill: none; stroke: var(--bloom); stroke-width: 1.25; stroke-linejoin: round; }
+  .line.gold { stroke: var(--enig); stroke-width: 2; }
+  .thr { stroke: color-mix(in srgb, var(--wash) 90%, transparent); stroke-dasharray: 6 6; }
+  .cut { stroke: var(--rule); }
+  .head { fill: var(--state); }
+
+  .stats {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr));
+    gap: var(--s0) 0; padding: var(--s0) var(--gutter) calc(var(--gutter) * .4);
+  }
+  .stats > div { padding: 0 var(--s0); border-left: 1px solid var(--rule); }
+  .stats > div[hidden] { display: none; }
+  #sources-box { grid-column: span 2; }
+
+  table { border-collapse: collapse; font-size: .9rem; line-height: 1.5; margin-top: .3rem; }
+  td { padding: 0 var(--s0) 0 0; white-space: nowrap; }
+  td:first-child { color: var(--wash); }
+
+  .panels {
+    flex: 2.6 1 0; min-height: 0;
+    display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, .42fr); grid-template-rows: 1fr 1fr .8fr;
+    grid-template-areas: "amp iq" "turb iq" "fall fall";
+    gap: var(--s0) calc(var(--gutter) / 2); padding: var(--s1) var(--gutter) 0;
+  }
+  .panels[hidden] { display: none; }
+  .panels canvas { display: block; width: 100%; height: 100%; min-height: 0; }
+  #amp { grid-area: amp; }
+  #turb { grid-area: turb; }
+  #iq { grid-area: iq; }
+  #fall { grid-area: fall; }
+  @media (max-width: 800px), (max-height: 560px) {
+    body { height: auto; min-height: 100svh; overflow: visible; }
+    figure { flex: none; height: 240px; }
+    .panels { flex: none; grid-template-columns: 1fr; grid-template-rows: none; grid-template-areas: "amp" "turb" "iq" "fall"; }
+    .panels canvas { height: 220px; }
+    .panels #iq { height: auto; aspect-ratio: 1; }
+  }
+
+  .hint { margin: var(--s0) 0 0; color: var(--wash); font-size: var(--s1); max-width: 40ch; }
+  .hint:empty { display: none; }
+  body.empty header { flex: 1; align-items: center; }
+  body.empty :is(.reading, figure, .needs-data) { display: none; }
+
+  @media (prefers-reduced-motion: reduce) { h1 { transition: none; } }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="state" aria-live="polite">Waiting</h1>
+    <p id="hint" class="hint"></p>
+  </div>
+  <dl class="reading">
+    <div><dt>Variance</dt><dd id="var">–</dd></div>
+    <div><dt>Threshold</dt><dd id="thr">–</dd></div>
+    <div><dt>Ratio</dt><dd id="ratio">–</dd></div>
+  </dl>
+</header>
+
+<figure><svg id="chart" role="img" aria-label="Turbulence variance per section"></svg></figure>
+
+<section class="panels" id="panels" hidden>
+  <canvas id="amp" role="img" aria-label="Amplitude per subcarrier"></canvas>
+  <canvas id="turb" role="img" aria-label="Turbulence per subcarrier"></canvas>
+  <canvas id="iq" role="img" aria-label="Constellation"></canvas>
+  <canvas id="fall" role="img" aria-label="Amplitude over time"></canvas>
+</section>
+
+<dl class="stats">
+  <div class="needs-data"><dt>Last motion</dt><dd id="last-motion">–</dd></div>
+  <div class="needs-data"><dt>Motion</dt><dd id="share">–</dd></div>
+  <div class="needs-data"><dt>Packet rate</dt><dd id="rate">–</dd></div>
+  <div id="rssi-box" hidden><dt>RSSI</dt><dd id="rssi"></dd></div>
+  <div id="sources-box" hidden><dt>Sources</dt><dd><table id="sources"></table></dd></div>
+  <div id="channel-box" hidden><dt>Channel</dt><dd id="channel"></dd></div>
+  <div id="gain-box" hidden><dt>Gain</dt><dd id="gain"></dd></div>
+  <div id="band-box" hidden><dt>Band</dt><dd id="band"></dd></div>
+  <div><dt>Input</dt><dd id="link">–</dd></div>
+</dl>
+
+<script>
+// shortcut: firmware prints one section per MV_WINDOW (100) emitter packets; update if nbvi.rs changes it.
+const PACKETS_PER_SECTION = 100;
+const HISTORY = 720, STEP = 6, DECADES = 1.5;
+
+const $ = id => document.getElementById(id);
+const S = { sections: [], link: null, channel: null, gain: null, band: null };
+
+const es = new EventSource('/events');
+es.onopen = () => { S.sections = []; };   // the server replays its history on every connect
+es.onerror = () => { S.link = { up: false, dev: 'csi-dash' }; schedule(); };
+es.onmessage = e => {
+  const m = JSON.parse(e.data);
+  if (m.t === 'csi') addCsi(m);
+  else if (m.t === 'section') {
+    S.sections.push(m);
+    if (S.sections.length > HISTORY) S.sections.shift();
+  } else S[m.t] = m;
+  schedule();
+};
+
+let queued = false;
+function schedule() {
+  if (!queued) { queued = true; requestAnimationFrame(() => { queued = false; render(); }); }
+}
+setInterval(schedule, 1000);
+new ResizeObserver(schedule).observe($('chart'));
+
+const fmtVar = v => v >= 1e-4 || v === 0 ? +v.toPrecision(3) + '' : v.toExponential(2);
+const ago = ms => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min` : `${Math.floor(s / 3600)} h`;
+};
+const set = (id, html) => { if ($(id).innerHTML !== html) $(id).innerHTML = html; };
+const show = (id, on) => { $(id).hidden = !on; };
+const isMotion = s => s.var > s.thr;
+
+function render() {
+  const now = Date.now(), secs = S.sections, last = secs.at(-1);
+  const recent = secs.slice(-6), span = recent.length > 1 ? last.at - recent[0].at : 0;
+  const interval = span / Math.max(1, recent.length - 1);
+  const stale = last && now - last.at > Math.max(5000, 4 * interval);
+
+  let word, state;
+  if (S.link && !S.link.up) [word, state] = ['Disconnected', 'idle'];
+  else if (!last) [word, state] = ['Waiting', 'idle'];
+  else if (stale) [word, state] = ['No data', 'idle'];
+  else if (isMotion(last)) [word, state] = ['Motion', 'motion'];
+  else [word, state] = ['Still', 'still'];
+  if ($('state').textContent !== word) $('state').textContent = word;
+  document.body.classList.toggle('empty', !last);
+  const dev = S.link?.dev;
+  set('hint', !S.link ? ''
+    : !S.link.up ? (dev === 'no serial port' ? 'Plug in the sniffer board.' : `Lost ${dev}. Plug the board back in.`)
+    : !last && S.channel ? `Listening on channel ${S.channel.v}. Nothing from the emitter yet.`
+    : !last ? `Connected to ${dev}. Waiting for the sniffer to start; press reset on the board if this persists.`
+    : stale ? `Nothing from the emitter for ${ago(now - last.at)}.`
+    : '');
+  document.documentElement.dataset.state = state;
+  document.title = `${word} – sniffer`;
+
+  set('var', last ? fmtVar(last.var) : '–');
+  set('thr', last ? fmtVar(last.thr) : '–');
+  set('ratio', last ? `${(last.var / last.thr).toFixed(2)}<small>×</small>` : '–');
+
+  const lastMotion = secs.findLast(isMotion);
+  set('last-motion', !last ? '–' : !lastMotion ? 'None'
+    : now - lastMotion.at < 1000 ? 'Now' : `${ago(now - lastMotion.at)} <small>ago</small>`);
+  const moving = secs.filter(isMotion).length;
+  set('share', last ? `${Math.round(100 * moving / secs.length)} % <small>of ${secs.length}</small>` : '–');
+  set('rate', span > 0 ? `${Math.round(PACKETS_PER_SECTION * (recent.length - 1) * 1000 / span)} <small>pkt/s</small>` : '–');
+
+  // Per transmitter, from CSI_DATA lines when the logger prints them.
+  const totals = new Map();
+  for (const s of recent.slice(1)) for (const src of s.src) {
+    const t = totals.get(src.mac) ?? { n: 0, rssi: 0 };
+    t.n += src.n; t.rssi = src.rssi; totals.set(src.mac, t);
+  }
+  const sources = [...totals].sort((a, b) => b[1].n - a[1].n);
+  show('rssi-box', sources.length > 0);
+  if (sources.length) set('rssi', `${Math.round(sources[0][1].rssi)} <small>dBm</small>`);
+  show('sources-box', sources.length > 1);
+  set('sources', sources.map(([mac, t]) =>
+    `<tr><td>${mac}</td><td>${span > 0 ? Math.round(t.n * 1000 / span) : '–'}/s</td><td>${Math.round(t.rssi)} dBm</td></tr>`).join(''));
+
+  show('channel-box', S.channel);
+  if (S.channel) set('channel', S.channel.v);
+  show('gain-box', S.gain);
+  if (S.gain) set('gain', S.gain.agc === null ? 'Auto' : `${S.gain.agc} <small>AGC</small> ${S.gain.fft} <small>FFT</small>`);
+  show('band-box', S.band);
+  if (S.band) set('band', `${S.band.v.length} <small>subcarriers, ${S.band.v[0]}–${S.band.v.at(-1)}</small>`);
+
+  set('link', !S.link ? '–' : `${S.link.up ? '' : 'Lost '}<small>${S.link.dev === '-' ? 'stdin' : S.link.dev}</small>`);
+
+  drawChart(now);
+  show('panels', CSI.rows.length > 0);
+  if (CSI.rows.length) drawPanels(now);
+}
+
+function drawChart(now) {
+  const svg = $('chart'), W = svg.clientWidth, H = svg.clientHeight;
+  if (!W || !H) return;
+  svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+  const secs = S.sections, x0 = 28, top = 12, bottom = H - 26, mid = (top + bottom) / 2;
+  const perDecade = (bottom - top) / 2 / DECADES;
+  const y = s => {
+    const d = Math.log10(Math.max(s.var, 1e-12) / s.thr);
+    return (mid - Math.max(-DECADES, Math.min(DECADES, d)) * perDecade).toFixed(1);
+  };
+
+  const shown = secs.slice(-Math.floor((W - x0) / STEP) - 1);
+  const X = i => W - (shown.length - 1 - i) * STEP;
+  let line = '', cuts = '';
+  shown.forEach((s, i) => {
+    line += `${i ? 'L' : 'M'}${X(i)} ${y(s)}`;
+    if (i && Math.floor((now - shown[i - 1].at) / 60000) !== Math.floor((now - s.at) / 60000)) {
+      const m = Math.floor((now - shown[i - 1].at) / 60000);
+      cuts += `<line class="cut" x1="${X(i)}" x2="${X(i)}" y1="${top}" y2="${bottom}"/><text x="${X(i)}" y="${H - 6}" text-anchor="middle">−${m} min</text>`;
+    }
+  });
+
+  let out = `<defs><clipPath id="above"><rect x="0" y="-8" width="${W}" height="${mid + 8}"/></clipPath></defs>${cuts}`;
+  if (shown.length > 1) {
+    const ends = (to) => `L${X(shown.length - 1)} ${to}L${X(0)} ${to}Z`;
+    out += `<path class="exposure" d="${line}${ends(bottom)}"/>`;
+    out += `<path class="over" clip-path="url(#above)" d="${line}${ends(mid)}"/>`;
+  }
+  out += `<line class="thr" x1="${x0}" x2="${W}" y1="${mid}" y2="${mid}"/>`;
+  out += `<text x="${x0 + 4}" y="${mid - 10}">threshold</text>`;
+  out += `<text transform="translate(${x0 - 16} ${mid}) rotate(-90)" text-anchor="middle">turbulence variance</text>`;
+  out += `<path class="line" d="${line}"/><path class="line gold" clip-path="url(#above)" d="${line}"/>`;
+  if (shown.length) out += `<circle class="head" cx="${W}" cy="${y(shown.at(-1))}" r="4"/>`;
+  svg.innerHTML = out;
+}
+
+// ---- Raw CSI panels (from CSI_DATA lines; the server decodes them to I/Q and a first subcarrier k0) ----
+
+const P = { deep: '#0a2142', wash: '#6e93b8', bloom: '#e8f1f8', enig: '#dda878' };
+const rgba = (hex, a = 1) => { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${n >> 8 & 255},${n & 255},${a})`; };
+// shortcut: mirrors BAND (buffer slots, k + 32) in sniffer.rs; an "NBVI band:" line overrides it.
+const DEFAULT_BAND = [12, 14, 16, 18, 20, 24, 28, 36, 40, 44, 48, 52];
+const KEEP = 1000, WINDOW = 100, DOTS = 6;
+const CSI = { rows: [], seen: new Map(), mac: null };
+
+function addCsi(m) {
+  // Follow the busiest transmitter: the sniffer scores only its emitter, which should dominate.
+  CSI.seen.set(m.mac, (CSI.seen.get(m.mac) ?? 0) + 1);
+  const top = [...CSI.seen].reduce((a, b) => b[1] > a[1] ? b : a)[0];
+  const last = CSI.rows.at(-1);
+  if (top !== CSI.mac || (last && (last.k0 !== m.k0 || last.amp.length * 2 !== m.d.length))) {
+    CSI.mac = top; CSI.rows = [];
+  }
+  if (m.mac !== top) return;
+  const d = m.d, amp = new Float32Array(d.length / 2);
+  for (let i = 0; i < amp.length; i++) amp[i] = Math.hypot(d[2 * i], d[2 * i + 1]);
+  CSI.rows.push({ d, amp, k0: m.k0, at: Date.now() });
+  if (CSI.rows.length > KEEP) CSI.rows.shift();
+}
+
+function sizeCanvas(c) {
+  const dpr = Math.min(devicePixelRatio || 1, 2), w = c.clientWidth, h = c.clientHeight;
+  if (c.width !== Math.round(w * dpr) || c.height !== Math.round(h * dpr)) {
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  }
+  const ctx = c.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+
+// Same treatment as label() in site/src/lib/stage.ts: body face, haloed in the page colour.
+function label(ctx, s, x, y, fill = rgba(P.bloom, .75), align = 'left', vertical = false) {
+  ctx.save();
+  ctx.font = `500 13px ${getComputedStyle(document.documentElement).getPropertyValue('--body')}`;
+  ctx.fillStyle = fill; ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.translate(x, y);
+  if (vertical) ctx.rotate(-Math.PI / 2);
+  ctx.strokeStyle = P.deep; ctx.lineWidth = 4; ctx.lineJoin = 'round';
+  ctx.strokeText(s, 0, 0); ctx.fillText(s, 0, 0);
+  ctx.restore();
+}
+
+const minus = k => (k < 0 ? '−' : '') + Math.abs(k);
+
+/** Plot box with a vertical label on the left and a subcarrier axis below; X maps buffer index i. */
+function subcarrierPanel(canvas, n, k0, name) {
+  const { ctx, w, h } = sizeCanvas(canvas), r = { x: 34, y: 10, w: w - 40, h: h - 52 };
+  const X = i => r.x + (i + .5) / n * r.w;
+  ctx.strokeStyle = rgba(P.wash, .25); ctx.lineWidth = 1;
+  for (let k = Math.ceil(k0 / 8) * 8; k <= k0 + n - 1; k += 8) {
+    ctx.beginPath(); ctx.moveTo(X(k - k0), r.y); ctx.lineTo(X(k - k0), r.y + r.h); ctx.stroke();
+    label(ctx, minus(k), X(k - k0), r.y + r.h + 12, rgba(P.wash), 'center');
+  }
+  label(ctx, 'subcarrier', r.x + r.w / 2, r.y + r.h + 32, rgba(P.bloom, .75), 'center');
+  label(ctx, name, r.x - 18, r.y + r.h / 2, rgba(P.bloom, .75), 'center', true);
+  return { ctx, r, X };
+}
+
+/** Runs of subcarriers that carry signal (guards and DC read as zero), so lines break across them. */
+function runs(alive) {
+  const out = [];
+  alive.forEach((on, i) => { if (on) (alive[i - 1] ? out.at(-1) : out[out.length] = []).push(i); });
+  return out;
+}
+
+function drawPanels(now) {
+  const rows = CSI.rows, last = rows.at(-1), n = last.amp.length, k0 = last.k0, win = rows.slice(-WINDOW);
+  const mean = new Float32Array(n), lo = new Float32Array(n).fill(Infinity), hi = new Float32Array(n), sd = new Float32Array(n);
+  for (const r of win) for (let i = 0; i < n; i++) {
+    mean[i] += r.amp[i] / win.length; lo[i] = Math.min(lo[i], r.amp[i]); hi[i] = Math.max(hi[i], r.amp[i]);
+  }
+  for (const r of win) for (let i = 0; i < n; i++) sd[i] += (r.amp[i] - mean[i]) ** 2 / win.length;
+  const peak = Math.max(1, ...hi), alive = [...mean].map(m => m > peak * .02), segs = runs(alive);
+
+  { // amplitude: the latest packet over the recent min–max envelope
+    const { ctx, r, X } = subcarrierPanel($('amp'), n, k0, 'amplitude');
+    const Y = v => r.y + r.h * (1 - v / (peak * 1.08));
+    for (const seg of segs) {
+      ctx.beginPath();
+      seg.forEach(i => ctx.lineTo(X(i), Y(hi[i])));
+      [...seg].reverse().forEach(i => ctx.lineTo(X(i), Y(lo[i])));
+      ctx.fillStyle = rgba(P.wash, .25); ctx.fill();
+      ctx.beginPath();
+      seg.forEach(i => ctx.lineTo(X(i), Y(last.amp[i])));
+      ctx.strokeStyle = P.bloom; ctx.lineWidth = 1.5; ctx.stroke();
+    }
+  }
+
+  { // turbulence per subcarrier: how much each one's amplitude wanders (std / mean) over the window
+    const { ctx, r, X } = subcarrierPanel($('turb'), n, k0, 'turbulence');
+    const cv = [...mean].map((m, i) => alive[i] ? Math.sqrt(sd[i]) / m : 0);
+    const top = Math.max(1e-6, ...cv) * 1.08, band = new Set((S.band?.v ?? DEFAULT_BAND).map(s => s - 32));
+    const bw = Math.max(2, r.w / n * .62);
+    cv.forEach((v, i) => {
+      ctx.fillStyle = band.has(k0 + i) ? P.enig : rgba(P.wash, .6);
+      ctx.fillRect(X(i) - bw / 2, r.y + r.h * (1 - v / top), bw, r.h * v / top);
+    });
+  }
+
+  { // constellation: raw I/Q of every subcarrier, the latest packet bright over a short fading trail.
+    // Unrotated, so it spins with each packet's carrier-offset phase.
+    const { ctx, w, h } = sizeCanvas($('iq')), s = Math.min(w, h) - 56, cx = w / 2, cy = h / 2;
+    const recent = rows.slice(-DOTS);
+    let m = 1;
+    for (const r of recent) for (const a of r.amp) m = Math.max(m, a);
+    const k = s / 2 / m;
+    ctx.strokeStyle = rgba(P.wash, .25); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, s / 2, 0, 2 * Math.PI);
+    ctx.moveTo(cx - s / 2, cy); ctx.lineTo(cx + s / 2, cy); ctx.moveTo(cx, cy - s / 2); ctx.lineTo(cx, cy + s / 2); ctx.stroke();
+    recent.forEach((r, j) => {
+      const latest = j === recent.length - 1;
+      ctx.fillStyle = latest ? P.bloom : rgba(P.wash, .15 + .5 * j / recent.length);
+      const sz = latest ? 3 : 2;
+      for (let i = 0; i < r.d.length; i += 2) {
+        const [x, y] = [r.d[i], r.d[i + 1]];
+        if (!x && !y) continue;
+        ctx.fillRect(cx + x * k - sz / 2, cy - y * k - sz / 2, sz, sz);
+      }
+    });
+    label(ctx, 'I', cx + s / 2 + 12, cy, rgba(P.bloom, .75), 'center');
+    label(ctx, 'Q', cx, cy - s / 2 - 12, rgba(P.bloom, .75), 'center');
+  }
+
+  { // waterfall: each subcarrier's amplitude relative to its own mean, oldest left, newest right
+    const { ctx, w, h } = sizeCanvas($('fall')), r = { x: 54, y: 8, w: w - 60, h: h - 32 }, cols = rows.length;
+    const all = new Float32Array(n);
+    for (const row of rows) for (let i = 0; i < n; i++) all[i] += row.amp[i] / rows.length;
+    const img = new ImageData(cols, n), stops = [P.deep, P.wash, P.bloom].map(c => [1, 3, 5].map(i => parseInt(c.slice(i, i + 2), 16)));
+    rows.forEach((row, x) => {
+      for (let i = 0; i < n; i++) {
+        const t = alive[i] && all[i] > 0 ? Math.max(0, Math.min(1, (row.amp[i] / all[i] - .6) / .8)) : 0;
+        const [a, b] = t < .5 ? [stops[0], stops[1]] : [stops[1], stops[2]], f = t < .5 ? t * 2 : t * 2 - 1;
+        const o = ((n - 1 - i) * cols + x) * 4;
+        img.data[o] = a[0] + (b[0] - a[0]) * f; img.data[o + 1] = a[1] + (b[1] - a[1]) * f;
+        img.data[o + 2] = a[2] + (b[2] - a[2]) * f; img.data[o + 3] = 255;
+      }
+    });
+    const off = drawPanels.off ??= new OffscreenCanvas(cols, n);
+    if (off.width !== cols || off.height !== n) { off.width = cols; off.height = n; }
+    off.getContext('2d').putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(off, r.x, r.y, r.w, r.h);
+    for (const kk of [k0, k0 + n - 1]) label(ctx, minus(kk), r.x - 8, r.y + r.h * (1 - (kk - k0 + .5) / n), rgba(P.wash), 'right');
+    label(ctx, 'subcarrier', r.x - 40, r.y + r.h / 2, rgba(P.bloom, .75), 'center', true);
+    label(ctx, `−${ago(now - rows[0].at)}`, r.x, r.y + r.h + 12, rgba(P.wash));
+    label(ctx, 'now', r.x + r.w, r.y + r.h + 12, rgba(P.wash), 'right');
+    label(ctx, 'amplitude over time', r.x + r.w / 2, r.y + r.h + 12, rgba(P.bloom, .75), 'center');
+  }
+}
+</script>
+</body>
+</html>

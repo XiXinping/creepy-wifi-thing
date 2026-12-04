@@ -1,0 +1,16 @@
+ESP-ROM:esp32c6-20220919
+Starting sniffer (observer, receiver) on channel 7
+Gain locked: AGC 42, FFT 3
+Gain unlocked
+NBVI band: [12, 14, 16], threshold: 0.0021
+CSI_DATA,STA,10:BD:A3:AD:9F:C8,-51,11,0,0,0,0,0,0,0,0,0,-98,0,7,0,708530229,0,36,0,0,708.530229,128,[0 0 -21 21 ]
+CSI_DATA,STA,10:BD:A3:AD:9F:C8,-52,11,0,0,0,0,0,0,0,0,0,-98,0,7,0,708531334,0,36,0,0,708.531334,128,[0 0 -21 21 ]
+CSI_DATA,STA,AA:BB:CC:DD:EE:FF,-80,11,0,0,0,0,0,0,0,0,0,-98,0,7,0,708531334,0,36,0,0,708.531334,128,[0 0 ]
+CSI_DATA,STA,garbage
+Turbulence Variance: 0.0031 (threshold 0.0016)
+MOTION DETECTED!
+[32mMOTION DETECTED![0m
+Turbulence Variance: NaN (threshold 0.0016)
+Turbulence Var
+Turbulence Variance: 0.0009 (threshold 0.0016)
+[33mMotion NOT Detected![0m
