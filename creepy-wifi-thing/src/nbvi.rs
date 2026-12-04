@@ -8,19 +8,19 @@ pub const BAND_SIZE: usize = 12;
 pub const CALIB_PACKETS: usize = 700;
 pub const WINDOW: usize = 200;
 pub const WINDOW_STEP: usize = 50;
-pub const MV_WINDOW: usize = 50;
+pub const MV_WINDOW: usize = 100;
 pub const ALPHA: f32 = 0.5;
 pub const THRESHOLD_PERCENTILE: f32 = 95.0;
 pub const THRESHOLD_FACTOR: f32 = 1.1;
 
-pub type Amps = [u8; NUM_SUBCARRIERS];
+pub type Amps = [f32; NUM_SUBCARRIERS];
 pub type Band = Vec<usize, BAND_SIZE>;
 
 pub fn amps(bytes: &[i8]) -> Amps {
-    let mut out = [0u8; NUM_SUBCARRIERS];
+    let mut out = [0.0; NUM_SUBCARRIERS];
     for (a, c) in out.iter_mut().zip(bytes.chunks_exact(2)) {
         let (x, y) = (c[0] as f32, c[1] as f32);
-        *a = (x * x + y * y).sqrt().round() as u8;
+        *a = (x * x + y * y).sqrt();
     }
     out
 }
@@ -59,7 +59,11 @@ pub fn select_band(window: &[Amps]) -> Band {
     let mut nbvi = [f32::INFINITY; NUM_SUBCARRIERS];
     for sc in 0..NUM_SUBCARRIERS {
         let m = window.iter().map(|r| r[sc] as f32).sum::<f32>() / n;
-        let var = window.iter().map(|r| (r[sc] as f32 - m).powi(2)).sum::<f32>() / n;
+        let var = window
+            .iter()
+            .map(|r| (r[sc] as f32 - m).powi(2))
+            .sum::<f32>()
+            / n;
         mean[sc] = m;
         if m > 0.0 {
             let std = var.sqrt();

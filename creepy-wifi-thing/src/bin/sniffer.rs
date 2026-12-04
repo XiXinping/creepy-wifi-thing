@@ -31,6 +31,7 @@
 #![no_std]
 #![no_main]
 
+use creepy_wifi_thing::filter::LowPassIirFilterArray;
 use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_sync::blocking_mutex::Mutex;
@@ -55,7 +56,9 @@ use micromath::statistics::Variance;
 
 use creepy_wifi_thing::stats::{rolling_variance, temporal_turbulence, turbulence_variance};
 
-use creepy_wifi_thing::nbvi::{self, Amps, Band, CALIB_PACKETS, MV_WINDOW, band_turbulence};
+use creepy_wifi_thing::nbvi::{
+    self, Amps, BAND_SIZE, Band, CALIB_PACKETS, MV_WINDOW, band_turbulence,
+};
 use creepy_wifi_thing::{CSI_LEN, MAX_PACKETS, NUM_SUBCARRIERS};
 extern crate alloc;
 
@@ -96,6 +99,9 @@ static PKT_TURBS: Mutex<
     CriticalSectionRawMutex,
     core::cell::RefCell<heapless::Deque<f32, MAX_PACKETS>>,
 > = Mutex::new(core::cell::RefCell::new(Deque::new()));
+
+const TURB_THRESH: f32 = 0.0016;
+const BAND: [usize; BAND_SIZE] = [12, 14, 16, 18, 20, 24, 28, 36, 40, 44, 48, 52];
 
 //fn on_csi(packet: &CsiPacket) {
 //    if let Some(header) = packet.frame.header
@@ -154,7 +160,7 @@ const GAIN_LOCK_PACKETS: i32 = 300;
 const MIN_SAFE_AGC: i32 = 30;
 
 static CALIB_BUF: static_cell::ConstStaticCell<[Amps; CALIB_PACKETS]> =
-    static_cell::ConstStaticCell::new([[0; NUM_SUBCARRIERS]; CALIB_PACKETS]);
+    static_cell::ConstStaticCell::new([[0.0; NUM_SUBCARRIERS]; CALIB_PACKETS]);
 
 async fn next_amps(client: &mut CsiNodeClient) -> (Amps, Option<(u8, i8)>) {
     loop {
@@ -206,29 +212,29 @@ fn unlock_gain() {
 }
 
 async fn pipeline(mut client: CsiNodeClient) {
-    let locked = lock_gain(&mut client).await;
+    //let locked = lock_gain(&mut client).await;
+    //
+    //let buf = CALIB_BUF.take();
+    //let (mut agc_min, mut agc_max) = (u8::MAX, 0u8);
+    //for row in buf.iter_mut() {
+    //    let gain;
+    //    (*row, gain) = next_amps(&mut client).await;
+    //    if let Some((agc, _)) = gain {
+    //        (agc_min, agc_max) = (agc_min.min(agc), agc_max.max(agc));
+    //    }
+    //}
+    //println!("Baseline AGC range: {}..={}", agc_min, agc_max);
+    //let calibration = nbvi::calibrate(buf);
+    //
+    //if locked {
+    //    unlock_gain();
+    //}
+    //let Some((band, threshold)) = calibration else {
+    //    panic!("NBVI calibration produced no band");
+    //};
+    //println!("NBVI band: {:?}, threshold: {}", band.as_slice(), threshold);
 
-    let buf = CALIB_BUF.take();
-    let (mut agc_min, mut agc_max) = (u8::MAX, 0u8);
-    for row in buf.iter_mut() {
-        let gain;
-        (*row, gain) = next_amps(&mut client).await;
-        if let Some((agc, _)) = gain {
-            (agc_min, agc_max) = (agc_min.min(agc), agc_max.max(agc));
-        }
-    }
-    println!("Baseline AGC range: {}..={}", agc_min, agc_max);
-    let calibration = nbvi::calibrate(buf);
-
-    if locked {
-        unlock_gain();
-    }
-    let Some((band, threshold)) = calibration else {
-        panic!("NBVI calibration produced no band");
-    };
-    println!("NBVI band: {:?}, threshold: {}", band.as_slice(), threshold);
-
-    csi_task(client, band, threshold).await;
+    csi_task(client, Vec::from(BAND), TURB_THRESH).await;
 }
 
 async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
@@ -237,9 +243,13 @@ async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
     let mut rate_count: u32 = 0;
     let mut last_rate_time = Instant::now();
 
+    let mut low_pass_filters = LowPassIirFilterArray::new(900.0, 11.0);
+
     loop {
         let (amps, _) = next_amps(&mut client).await;
-        let pkt_turb = band_turbulence(&amps, &band);
+        let low_pass_filtered_amps = &mut low_pass_filters.process_array(amps);
+        let pkt_turb =
+            band_turbulence(&low_pass_filtered_amps.clone().into_array().unwrap(), &band);
 
         // Throw out any NaNs
         if !pkt_turb.is_finite() {
@@ -252,7 +262,7 @@ async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
         count += 1;
         rate_count += 1;
 
-        if count % MV_WINDOW as u32 == 0 && pkt_turbs.len() >= 2 {
+        if count.is_multiple_of(MV_WINDOW as u32) && pkt_turbs.len() >= 2 {
             let turb_var = pkt_turbs.make_contiguous().variance();
 
             // Compute packets/sec over the last 50-packet window
@@ -268,7 +278,7 @@ async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
                 "Turbulence Variance: {} (threshold {})",
                 turb_var, threshold
             );
-            //println!("Packet Rate: {:.1} pps", pps);
+            //println!("Packet Rate: {:.1} pps Count: {}", pps, count);
             if turb_var > threshold {
                 println!("MOTION DETECTED!");
                 println!("\x1b[32mMOTION DETECTED!\x1b[0m");
