@@ -5,12 +5,15 @@ use micromath::F32Ext;
 use micromath::statistics::Variance;
 
 pub const BAND_SIZE: usize = 12;
+#[cfg(not(feature = "esp32c5"))]
 pub const CALIB_PACKETS: usize = 700;
+#[cfg(feature = "esp32c5")]
+pub const CALIB_PACKETS: usize = 600;
 pub const WINDOW: usize = 200;
 pub const WINDOW_STEP: usize = 50;
 pub const MV_WINDOW: usize = 100;
 pub const ALPHA: f32 = 0.5;
-pub const THRESHOLD_PERCENTILE: f32 = 95.0;
+pub const THRESHOLD_PERCENTILE: f32 = 92.0;
 pub const THRESHOLD_FACTOR: f32 = 1.1;
 
 pub type Amps = [f32; NUM_SUBCARRIERS];

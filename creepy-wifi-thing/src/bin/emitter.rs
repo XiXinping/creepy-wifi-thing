@@ -72,8 +72,8 @@ fn phy() -> EmitterPhy {
     PHY
 }
 
-/// Delay between injected frames. 20 ms is ~50 frames/s.
-const PERIOD: Duration = Duration::from_millis(20);
+/// Delay between injected frames. 2.5 ms is ~400 frames/s.
+const PERIOD: Duration = Duration::from_micros(2500);
 
 /// Address a specific receiver instead of broadcasting. Broadcast is the default; unicasting to
 /// one receiver tends to raise *that* receiver's CSI callback rate.
@@ -108,9 +108,9 @@ async fn main(spawner: Spawner) -> ! {
     }
 
     println!(
-        "Starting emitter (sensing transmitter) — channel {}, {} ms period",
+        "Starting emitter (sensing transmitter) — channel {}, {} µs period",
         CHANNEL,
-        PERIOD.as_millis()
+        PERIOD.as_micros()
     );
 
     let hardware = NodeHardware::new(controller);

@@ -100,7 +100,10 @@ static PKT_TURBS: Mutex<
     core::cell::RefCell<heapless::Deque<f32, MAX_PACKETS>>,
 > = Mutex::new(core::cell::RefCell::new(Deque::new()));
 
+const AUTO_THRESHOLD: bool = true;
 const TURB_THRESH: f32 = 0.0016;
+const LP_RATE_HZ: f32 = 400.0;
+const LP_CUTOFF_HZ: f32 = 11.0;
 const BAND: [usize; BAND_SIZE] = [12, 14, 16, 18, 20, 24, 28, 36, 40, 44, 48, 52];
 
 //fn on_csi(packet: &CsiPacket) {
@@ -168,9 +171,33 @@ async fn next_amps(client: &mut CsiNodeClient) -> (Amps, Option<(u8, i8)>) {
         if EMITTER_MAC.is_some() && packet.frame.transmitter() != EMITTER_MAC {
             continue;
         }
-        let CsiPayload::EspRaw { bytes, .. } = &packet.frame.payload else {
+        packet.clone().print_csi_w_metadata();
+        let CsiPayload::EspRaw { bytes, layout, .. } = &packet.frame.payload else {
             continue;
         };
+        // The C5's 106-byte L-LTF buffer holds 12-bit I and Q as little-endian
+        // words, so only its first 26 subcarriers (k = 0..=25 of the 0..=26, -26..=-1 order) fit.
+        // Each lands at the C6 slot k + 32 so the rest of the pipeline stays unchanged.
+        #[cfg(feature = "esp32c5")]
+        {
+            let Some(seg) = layout.segments().first() else {
+                continue;
+            };
+            let word = |lo: i8, hi: i8| {
+                let w = (lo as u8 as i16 | ((hi as u8 as i16) << 8)) & 0xfff;
+                if w & 0x800 != 0 { w - 0x1000 } else { w }
+            };
+            let mut amps = [0.0; NUM_SUBCARRIERS];
+            for (k, c) in seg.indices().zip(bytes.chunks_exact(4)) {
+                if let Some(a) = amps.get_mut((k + 32) as usize) {
+                    let (i, q) = (word(c[0], c[1]) as f32, word(c[2], c[3]) as f32);
+                    *a = (i * i + q * q).sqrt();
+                }
+            }
+            return (amps, packet.rx_gain);
+        }
+        #[cfg(not(feature = "esp32c5"))]
+        let _ = layout;
         if bytes.len() < CSI_LEN {
             continue;
         }
@@ -212,29 +239,39 @@ fn unlock_gain() {
 }
 
 async fn pipeline(mut client: CsiNodeClient) {
-    //let locked = lock_gain(&mut client).await;
-    //
-    //let buf = CALIB_BUF.take();
-    //let (mut agc_min, mut agc_max) = (u8::MAX, 0u8);
-    //for row in buf.iter_mut() {
-    //    let gain;
-    //    (*row, gain) = next_amps(&mut client).await;
-    //    if let Some((agc, _)) = gain {
-    //        (agc_min, agc_max) = (agc_min.min(agc), agc_max.max(agc));
-    //    }
-    //}
-    //println!("Baseline AGC range: {}..={}", agc_min, agc_max);
-    //let calibration = nbvi::calibrate(buf);
-    //
-    //if locked {
-    //    unlock_gain();
-    //}
-    //let Some((band, threshold)) = calibration else {
-    //    panic!("NBVI calibration produced no band");
-    //};
-    //println!("NBVI band: {:?}, threshold: {}", band.as_slice(), threshold);
+    if AUTO_THRESHOLD {
+        let locked = lock_gain(&mut client).await;
 
-    csi_task(client, Vec::from(BAND), TURB_THRESH).await;
+        let buf = CALIB_BUF.take();
+        let mut low_pass = LowPassIirFilterArray::new(LP_RATE_HZ, LP_CUTOFF_HZ);
+        let (mut agc_min, mut agc_max) = (u8::MAX, 0u8);
+        println!("Calibrating: keep the room still");
+        for row in buf.iter_mut() {
+            let (amps, gain) = next_amps(&mut client).await;
+            *row = low_pass.process_array(amps).into_array().unwrap();
+            if let Some((agc, _)) = gain {
+                (agc_min, agc_max) = (agc_min.min(agc), agc_max.max(agc));
+            }
+        }
+        println!("Baseline AGC range: {}..={}", agc_min, agc_max);
+        let calibration = nbvi::calibrate(buf);
+
+        if locked {
+            unlock_gain();
+        }
+        let Some((band, threshold)) = calibration else {
+            panic!("NBVI calibration produced no band");
+        };
+        println!("NBVI band: {:?}, threshold: {}", band.as_slice(), threshold);
+        return csi_task(client, band, threshold).await;
+    }
+
+    // The C5 only reports k = 0..=25 (slots 32..=57): keep the BAND entries it has.
+    #[cfg(feature = "esp32c5")]
+    let band = BAND.iter().copied().filter(|&s| (32..58).contains(&s)).collect();
+    #[cfg(not(feature = "esp32c5"))]
+    let band = Vec::from(BAND);
+    csi_task(client, band, TURB_THRESH).await;
 }
 
 async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
@@ -243,7 +280,7 @@ async fn csi_task(mut client: CsiNodeClient, band: Band, threshold: f32) {
     let mut rate_count: u32 = 0;
     let mut last_rate_time = Instant::now();
 
-    let mut low_pass_filters = LowPassIirFilterArray::new(900.0, 11.0);
+    let mut low_pass_filters = LowPassIirFilterArray::new(LP_RATE_HZ, LP_CUTOFF_HZ);
 
     loop {
         let (amps, _) = next_amps(&mut client).await;
