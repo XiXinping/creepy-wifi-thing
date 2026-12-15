@@ -10,6 +10,7 @@ CSI_DATA,STA,garbage
 Turbulence Variance: 0.0031 (threshold 0.0016)
 MOTION DETECTED!
 [32mMOTION DETECTED![0m
+CSI_DATA,STA,10:BD:A3:AD:9F:C8,-51,11,0,0,0,0,0,0,0,0,0,-98,0,7,0,708530229,0,36,0,0,708.530229,128,[0 0 -21 Turbulence Variance: 0.0004 (threshold 0.0016)
 Turbulence Variance: NaN (threshold 0.0016)
 Turbulence Var
 Turbulence Variance: 0.0009 (threshold 0.0016)

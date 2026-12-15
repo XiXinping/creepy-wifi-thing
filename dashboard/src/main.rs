@@ -60,6 +60,50 @@ impl Parser {
         let line = strip_ansi(raw);
         let line = line.trim();
 
+        // The CSI logger and the detector print from different tasks, so a report can land mid-way
+        // through a CSI_DATA line: look for reports anywhere, and parse CSI last.
+        let after = |marker: &str| line.split_once(marker).map(|(_, rest)| rest);
+        if let Some(rest) = after("Turbulence Variance: ") {
+            let (var, thr) = rest.strip_suffix(')')?.split_once(" (threshold ")?;
+            let (var, thr): (f32, f32) = (var.parse().ok()?, thr.parse().ok()?);
+            if !var.is_finite() || !thr.is_finite() {
+                return None;
+            }
+            let src: Vec<String> = std::mem::take(&mut self.sources)
+                .into_iter()
+                .map(|(mac, (n, sum))| {
+                    format!(r#"{{"mac":"{mac}","n":{n},"rssi":{:.1}}}"#, sum as f64 / n as f64)
+                })
+                .collect();
+            let src = src.join(",");
+            return Some((
+                "section",
+                format!(r#"{{"t":"section","var":{var},"thr":{thr},"at":{now_ms},"src":[{src}]}}"#),
+            ));
+        }
+
+        if let Some(rest) = after("Gain locked: AGC ") {
+            let (agc, fft) = rest.split_once(", FFT ")?;
+            let (agc, fft): (i32, i32) = (agc.parse().ok()?, fft.parse().ok()?);
+            return Some(("gain", format!(r#"{{"t":"gain","agc":{agc},"fft":{fft}}}"#)));
+        }
+        if line.starts_with("Gain lock skipped") {
+            return Some(("gain", r#"{"t":"gain","agc":null,"fft":null}"#.into()));
+        }
+
+        if line.starts_with("Starting sniffer") {
+            let ch: u8 = line.rsplit_once("channel ")?.1.parse().ok()?;
+            return Some(("channel", format!(r#"{{"t":"channel","v":{ch}}}"#)));
+        }
+
+        if let Some(rest) = line.strip_prefix("NBVI band: [") {
+            let band = rest.split_once(']')?.0;
+            if !band.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ') {
+                return None;
+            }
+            return Some(("band", format!(r#"{{"t":"band","v":[{band}]}}"#)));
+        }
+
         // Columns per esp-csi-rs ESP_CSI_TOOL_HEADER: type,role,mac,rssi,...
         if let Some(rest) = line.strip_prefix("CSI_DATA,") {
             let mut col = rest.split(',').skip(1);
@@ -81,47 +125,6 @@ impl Parser {
                 "csi",
                 format!(r#"{{"t":"csi","mac":"{mac}","rssi":{rssi},"k0":{k0},"d":[{iq}]}}"#),
             ));
-        }
-
-        if let Some(rest) = line.strip_prefix("Turbulence Variance: ") {
-            let (var, thr) = rest.strip_suffix(')')?.split_once(" (threshold ")?;
-            let (var, thr): (f32, f32) = (var.parse().ok()?, thr.parse().ok()?);
-            if !var.is_finite() || !thr.is_finite() {
-                return None;
-            }
-            let src: Vec<String> = std::mem::take(&mut self.sources)
-                .into_iter()
-                .map(|(mac, (n, sum))| {
-                    format!(r#"{{"mac":"{mac}","n":{n},"rssi":{:.1}}}"#, sum as f64 / n as f64)
-                })
-                .collect();
-            let src = src.join(",");
-            return Some((
-                "section",
-                format!(r#"{{"t":"section","var":{var},"thr":{thr},"at":{now_ms},"src":[{src}]}}"#),
-            ));
-        }
-
-        if let Some(rest) = line.strip_prefix("Gain locked: AGC ") {
-            let (agc, fft) = rest.split_once(", FFT ")?;
-            let (agc, fft): (i32, i32) = (agc.parse().ok()?, fft.parse().ok()?);
-            return Some(("gain", format!(r#"{{"t":"gain","agc":{agc},"fft":{fft}}}"#)));
-        }
-        if line.starts_with("Gain lock skipped") {
-            return Some(("gain", r#"{"t":"gain","agc":null,"fft":null}"#.into()));
-        }
-
-        if line.starts_with("Starting sniffer") {
-            let ch: u8 = line.rsplit_once("channel ")?.1.parse().ok()?;
-            return Some(("channel", format!(r#"{{"t":"channel","v":{ch}}}"#)));
-        }
-
-        if let Some(rest) = line.strip_prefix("NBVI band: [") {
-            let band = rest.split_once(']')?.0;
-            if !band.chars().all(|c| c.is_ascii_digit() || c == ',' || c == ' ') {
-                return None;
-            }
-            return Some(("band", format!(r#"{{"t":"band","v":[{band}]}}"#)));
         }
 
         None
@@ -314,7 +317,7 @@ mod tests {
         let events: Vec<_> =
             include_str!("../sample.log").lines().filter_map(|l| p.line(l, 1000)).collect();
         let kinds: Vec<_> = events.iter().map(|e| e.0).collect();
-        assert_eq!(kinds, ["channel", "gain", "band", "csi", "csi", "csi", "section", "section"]);
+        assert_eq!(kinds, ["channel", "gain", "band", "csi", "csi", "csi", "section", "section", "section"]);
         assert_eq!(events[0].1, r#"{"t":"channel","v":7}"#);
         assert_eq!(events[1].1, r#"{"t":"gain","agc":42,"fft":3}"#);
         assert_eq!(events[2].1, r#"{"t":"band","v":[12, 14, 16]}"#);
@@ -326,9 +329,11 @@ mod tests {
             events[6].1,
             r#"{"t":"section","var":0.0031,"thr":0.0016,"at":1000,"src":[{"mac":"10:BD:A3:AD:9F:C8","n":2,"rssi":-51.5},{"mac":"AA:BB:CC:DD:EE:FF","n":1,"rssi":-80.0}]}"#
         );
+        // A report spliced into a CSI line still counts.
+        assert_eq!(events[7].1, r#"{"t":"section","var":0.0004,"thr":0.0016,"at":1000,"src":[]}"#);
         // Sources reset per section; NaN lines and garbage are dropped.
         assert_eq!(
-            events[7].1,
+            events[8].1,
             r#"{"t":"section","var":0.0009,"thr":0.0016,"at":1000,"src":[]}"#
         );
     }
